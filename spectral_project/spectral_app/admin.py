@@ -3,8 +3,10 @@ from django.contrib import admin
 from .models import (
     FilterPosition, GeometricCalibration, ReflectanceCalibration,
     ReflectanceZeroCalibration, Project, DataAcquisition, ROIMeasurement,
-    Annotation, CameraSettings, BandParameter,
+    Annotation, CameraSettings, BandParameter, RoutineStep,
 )
+
+admin.site.register(RoutineStep)
 
 admin.site.register(FilterPosition)
 admin.site.register(GeometricCalibration)

@@ -143,10 +143,20 @@
       border: 2px solid var(--line); background: #0b0d13; transition: border-color .15s, transform .15s;
     }
     .band-thumb:hover img { border-color: var(--c); transform: scale(1.03); }
+    /* miniatura que esta sendo usada como imagem principal do canvas */
+    .band-thumb.active img { border-color: var(--c); box-shadow: 0 0 0 2px var(--c); }
+    .band-thumb.active span { color: var(--ink, inherit); font-weight: 700; }
     .band-thumb span { font-size: .72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 
     /* Curva espectral da forma selecionada: mesmo tamanho/borda de uma miniatura de banda */
     .spectrum { margin-bottom: 16px; }
+    .fluor-box { margin: -6px 0 16px; }
+    .fluor-box[hidden] { display: none; }
+    .fluor-table { width: 100%; border-collapse: collapse; font-size: .74rem; font-variant-numeric: tabular-nums; }
+    .fluor-table th { text-align: left; color: var(--muted2); font-weight: 600; padding: 3px 4px;
+                      border-bottom: 1px solid var(--line); }
+    .fluor-table td { padding: 3px 4px; border-bottom: 1px solid var(--line); }
+    .fluor-table .num { text-align: right; }
     .spectrum-box { position: relative; width: 100%; aspect-ratio: 8 / 5; border-radius: 6px;
                     border: 2px solid var(--line); background: var(--panel2); overflow: hidden; }
     .spectrum-box svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
@@ -331,15 +341,41 @@
       </div>
       <span class="spectrum-caption" id="spectrum-caption">reflectância calibrada (%)</span>
     </div>
+    {% if fluor_thumbs %}
+    <div class="fluor-box" id="fluor-box" hidden>
+      <h3 title="Contagens por segundo acima do escuro. Fundo = mediana de um anel em volta da forma (sem as outras formas). Líquido = sinal − fundo: desconta o que a placa/fita fluoresce sozinha.">Fluorescência (contagens/s)</h3>
+      <table class="fluor-table">
+        <thead><tr><th>Canal</th><th class="num">Líquido</th><th class="num">Sinal</th><th class="num">Fundo</th></tr></thead>
+        <tbody id="fluor-body"></tbody>
+      </table>
+    </div>
+    {% endif %}
     <h3 title="{% if thumbs_calibrated %}Reflectância calibrada ({{ refl_mode_label|lower }}): a mesma cor = a mesma reflectância em qualquer banda (0 a 100%).{% else %}Algumas bandas sem calibração aparecem cruas.{% endif %}">8 bandas ({% if thumbs_calibrated %}calibradas · {{ refl_mode_label|lower }}{% else %}cru{% endif %})</h3>
     <div class="bands-grid">
+      {% if ref_image_url %}
+      <a class="band-thumb" style="--c: #e5e7eb" href="{{ ref_image_url }}" target="_blank" data-bg="rgb" data-full="{{ ref_image_url }}" title="RGB artificial (660/520/460nm) — clique pra usar como imagem principal">
+        <img src="{{ ref_image_url }}" alt="RGB" loading="lazy">
+        <span>{% if ref_is_rgb %}RGB{% else %}Referência{% endif %}</span>
+      </a>
+      {% endif %}
       {% for b in band_thumbs %}
-      <a class="band-thumb" style="--c: {{ b.color }}" href="{{ b.url }}" target="_blank" title="{{ b.nm }}nm {% if b.calibrated %}calibrada{% else %}crua{% endif %} — abrir em tamanho real">
-        <img src="{{ b.url }}" alt="{{ b.nm }}nm" loading="lazy">
+      <a class="band-thumb" style="--c: {{ b.color }}" href="{{ b.url }}" target="_blank" data-bg="{{ b.nm }}" data-full="{{ b.url }}" title="{{ b.nm }}nm {% if b.calibrated %}calibrada{% else %}crua{% endif %} — clique pra usar como imagem principal (Ctrl+clique abre em tamanho real)">
+        <img src="{{ b.thumb_url }}" alt="{{ b.nm }}nm" loading="lazy">
         <span>{{ b.nm }}nm{% if not b.calibrated %} · cru{% endif %}</span>
       </a>
       {% endfor %}
     </div>
+    {% if fluor_thumbs %}
+    <h3 style="margin-top:14px" title="Sinal acima do escuro (contagens/s). Escala de cor fixa por canal (Parametrização): a mesma cor = a mesma intensidade em todas as imagens daquele canal. Canais diferentes não se comparam pela cor.">Fluorescência</h3>
+    <div class="bands-grid">
+      {% for f in fluor_thumbs %}
+      <a class="band-thumb" style="--c: #a3e635" href="{{ f.url }}" target="_blank" data-bg="F:{{ f.key }}" data-full="{{ f.url }}" title="Fluorescência {{ f.label }} — clique pra usar como imagem principal (Ctrl+clique abre em tamanho real)">
+        <img src="{{ f.thumb_url }}" alt="{{ f.label }}" loading="lazy">
+        <span>{{ f.label }}<br><small>0–{{ f.scale_txt }} cont/s</small></span>
+      </a>
+      {% endfor %}
+    </div>
+    {% endif %}
   </div>
 </div>
 
@@ -480,7 +516,15 @@
   const ctx    = canvas.getContext('2d');
   const img    = new Image();
 
-  img.onload = () => { canvas.width = img.naturalWidth; canvas.height = img.naturalHeight; applyZoom(null); redraw(); };
+  img.onload = () => {
+    // trocar de banda (mesmo tamanho) mantem o zoom/rolagem atuais; so
+    // reajusta a tela quando o tamanho muda (ex.: primeira carga)
+    const sameSize = canvas.width === img.naturalWidth && canvas.height === img.naturalHeight;
+    canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
+    if (sameSize) applyZoom(zoomLevel, zoomLevel === null ? undefined : viewCenterAnchor());
+    else applyZoom(null);
+    redraw();
+  };
 
   // ── Zoom ──────────────────────────────────────────────────────────────────
   // Só muda o tamanho exibido do canvas: canvasCoords() já converte o clique
@@ -592,7 +636,28 @@
     e.preventDefault(); e.stopImmediatePropagation();
     toggleZoomRect(false);
   }, true);
-  img.src = REF_IMAGE_URL;
+  // ── Imagem principal: RGB ou uma das 8 bandas (painel direito) ────────────
+  // Clique numa miniatura -> ela vira o fundo do canvas. As anotacoes nao
+  // mudam (todas as imagens da aquisicao tem o mesmo tamanho). A escolha
+  // fica salva no navegador, pra continuar valendo ao passar pra proxima
+  // amostra (ex.: captura com filtro que deixa o RGB escuro).
+  const BG_KEY = 'annotate-bg';
+  const bgThumbs = [...document.querySelectorAll('.band-thumb[data-bg]')];
+  function setBackground(key) {
+    const t = bgThumbs.find(el => el.dataset.bg === key) || bgThumbs[0];
+    if (!t) { img.src = REF_IMAGE_URL; return; }
+    bgThumbs.forEach(el => el.classList.toggle('active', el === t));
+    try { localStorage.setItem(BG_KEY, t.dataset.bg); } catch (e) {}
+    img.src = t.dataset.full;
+  }
+  bgThumbs.forEach(el => el.addEventListener('click', e => {
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;  // Ctrl+clique: abre em nova aba
+    e.preventDefault();
+    setBackground(el.dataset.bg);
+  }));
+  let savedBg = null;
+  try { savedBg = localStorage.getItem(BG_KEY); } catch (e) {}
+  setBackground(savedBg || 'rgb');
 
 
   // ── Curva espectral da forma selecionada (painel direito) ─────────────────
@@ -626,14 +691,15 @@
     spectrumKey = key;
     clearTimeout(spectrumTimer);
     spectrumReq++;                              // descarta resposta pendente de uma seleção anterior
-    if (!sel) { spectrumData = null; renderSpectrum(null, SPEC_EMPTY_MSG); return; }
+    if (!sel) { spectrumData = null; renderSpectrum(null, SPEC_EMPTY_MSG); renderFluor(null); return; }
     const label = `${SHAPE_NAMES[sel.kind]} ${sel.kind === 'point' ? 'C' : ''}${sel.idx + 1}`;
     spectrumTimer = setTimeout(async () => {
       const req = ++spectrumReq;
       try {
         const { ok, data } = await apiJSON(URLS.spectrum, { shape: sel.shape });
         if (req !== spectrumReq) return;
-        if (!ok || data.error) { renderSpectrum(null, data.error || 'Não foi possível calcular a curva.'); return; }
+        if (!ok || data.error) { renderSpectrum(null, data.error || 'Não foi possível calcular a curva.'); renderFluor(null); return; }
+        renderFluor(data.fluor || []);
         if (!data.calibrated) { renderSpectrum(null, 'Projeto sem calibração de reflectância 100%/0% — não dá pra calcular a reflectância.'); return; }
         spectrumData = { bands: data.bands, label };
         renderSpectrum(spectrumData);
@@ -641,6 +707,27 @@
         if (req === spectrumReq) renderSpectrum(null, 'Erro de rede ao calcular a curva.');
       }
     }, 250);
+  }
+
+  // Fluorescência da forma selecionada (contagens/s acima do escuro):
+  // sinal no ROI, fundo (anel em volta) e líquido = sinal − fundo
+  const fmtF = v => v === null || v === undefined ? '—' : Math.round(v).toLocaleString('pt-BR');
+  function renderFluor(list) {
+    const box = document.getElementById('fluor-box');
+    if (!box) return;
+    const body = document.getElementById('fluor-body');
+    if (!list || !list.length) { box.hidden = true; body.innerHTML = ''; return; }
+    body.innerHTML = '';
+    list.forEach(f => {
+      const tr = document.createElement('tr');
+      [f.label, fmtF(f.net), fmtF(f.signal), fmtF(f.background)].forEach((t, i) => {
+        const td = document.createElement('td'); td.textContent = t;
+        if (i) td.className = 'num';
+        tr.appendChild(td);
+      });
+      body.appendChild(tr);
+    });
+    box.hidden = false;
   }
 
   function renderSpectrum(d, message) {

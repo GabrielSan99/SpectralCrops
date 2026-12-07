@@ -6,3 +6,4 @@ __pycache__/
 spectral_project/captures_test/
 spectral_project/projects/
 spectral_project/spectral_app/yolo_kit/treinador_config.json
+spectral_project/db.sqlite3.bak*

@@ -96,6 +96,9 @@
                                   text-transform: uppercase; letter-spacing: 0.06em;
                                   text-align: center; margin-bottom: 6px; font-variant-numeric: tabular-nums; }
     .acq-pair { display: flex; gap: 6px; }
+    .acq-section-title { font-size: 0.8rem; font-weight: 700; color: var(--muted2); text-transform: uppercase;
+                         letter-spacing: 0.06em; margin: 0.4rem 0 0.6rem; }
+    .acq-section-title small { text-transform: none; letter-spacing: 0; font-weight: 400; }
     .acq-thumb { flex: 1; min-width: 0; background: #0b0d13; border: 1px solid var(--line);
                  border-radius: 8px; overflow: hidden; }
     .acq-thumb img { display: block; width: 100%; height: auto; }
@@ -168,7 +171,7 @@
 
         <div class="acq-rgb-wrap" id="acq-rgb-wrap" style="{% if not rgb_url %}display:none{% endif %}">
           <figure class="acq-rgb">
-            <img id="acq-rgb-img" src="{{ rgb_url }}" alt="RGB artificial (660/520/460nm)">
+            <img id="acq-rgb-img" class="deferred-img" data-src="{{ rgb_url }}" alt="RGB artificial (660/520/460nm)">
             <figcaption>RGB artificial (660→R · 520→G · 460→B) — só visualização</figcaption>
           </figure>
         </div>
@@ -179,16 +182,31 @@
             <div class="band-title">{{ pair.nm }}nm</div>
             <div class="acq-pair">
               <figure class="acq-thumb">
-                <img src="{{ pair.raw_url }}" alt="{{ pair.nm }}nm raw">
+                <img class="deferred-img" data-src="{{ pair.raw_url }}" alt="{{ pair.nm }}nm raw">
                 <figcaption>Raw</figcaption>
               </figure>
               <figure class="acq-thumb">
                 {% if pair.norm_url %}
-                <img src="{{ pair.norm_url }}" alt="{{ pair.nm }}nm mapa">
+                <img class="deferred-img" data-src="{{ pair.norm_url }}" alt="{{ pair.nm }}nm mapa">
                 {% else %}
                 <div class="placeholder-sm">sem mapa</div>
                 {% endif %}
                 <figcaption>Mapa</figcaption>
+              </figure>
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+
+        <h3 id="acq-fluor-title" class="acq-section-title" style="{% if not acq_fluor %}display:none{% endif %}">Fluorescência <small title="Escala fixa por canal (definida em Parametrização → Escala de exibição da fluorescência): a mesma cor = a mesma intensidade em todas as imagens daquele canal.">(sinal acima do escuro · escala fixa por canal, em contagens/s)</small></h3>
+        <div id="acq-fluor-gallery" class="acq-gallery">
+          {% for f in acq_fluor %}
+          <div class="acq-band-card">
+            <div class="band-title">{{ f.label }}</div>
+            <div class="acq-pair">
+              <figure class="acq-thumb">
+                <img class="deferred-img" data-src="{{ f.thumb_url }}" alt="{{ f.label }}">
+                <figcaption>{{ f.exposure_ms|floatformat:"-1" }} ms · escala 0–{{ f.scale_txt }}</figcaption>
               </figure>
             </div>
           </div>
@@ -222,6 +240,7 @@
   </div>
 
   {{ bands|json_script:"bands-data" }}
+  {{ fluor_steps|json_script:"fluor-steps-data" }}
 
 <script>
 const CSRF = '{{ csrf_token }}';
@@ -297,23 +316,39 @@ const CAPTURE_OFF_SECONDS = 1.5;   // mesmo tempo do time.sleep(1.5) entre banda
 const PER_BAND_SECONDS = LED_STABILIZE_SECONDS + CAPTURE_OFF_SECONDS;
 let capProgressTimer = null;
 
-function startCaptureProgress(bandsMeta) {
+/* Etapas da rotina, na ordem em que o backend executa: posiciona o filtro
+   Vazio (fim de curso), 8 bandas de reflectância e depois as etapas de
+   fluorescência (cada uma com a roda indo direto ao filtro dela). */
+const FLUOR_STEPS = JSON.parse(document.getElementById('fluor-steps-data').textContent);
+const HOMING_SECONDS = 3;          // fim de curso + ir ao Vazio
+const FILTER_MOVE_SECONDS = 1.5;   // roda indo de um filtro a outro
+function captureStages() {
+  const stages = [{ label: 'Posicionando o filtro Vazio…', seconds: HOMING_SECONDS }];
+  BAND_META.forEach(b => stages.push({ label: `Reflectância ${b.nm}nm…`, seconds: PER_BAND_SECONDS }));
+  FLUOR_STEPS.forEach(s => stages.push({ label: `Fluorescência ${s.label}…`, seconds: s.seconds + FILTER_MOVE_SECONDS }));
+  return stages;
+}
+
+function startCaptureProgress(stages) {
   const wrap = document.getElementById('cap-progress');
   const fill = document.getElementById('cap-progress-fill');
   const label = document.getElementById('cap-progress-label');
-  const total = bandsMeta.length;
-  const totalSeconds = total * PER_BAND_SECONDS;
+  const total = stages.length;
+  const ends = []; let acc = 0;
+  stages.forEach(s => { acc += s.seconds; ends.push(acc); });
+  const totalSeconds = acc;
   const start = Date.now();
+  const show = i => { label.textContent = `${stages[i].label} (${i + 1}/${total})`; };
   wrap.style.display = 'block';
   fill.style.width = '0%';
-  label.textContent = `Capturando ${bandsMeta[0].nm}nm… (1/${total})`;
+  show(0);
   clearInterval(capProgressTimer);
   capProgressTimer = setInterval(() => {
     const elapsed = (Date.now() - start) / 1000;
-    const idx = Math.min(total, Math.floor(elapsed / PER_BAND_SECONDS) + 1);
-    const pct = Math.min(97, (elapsed / totalSeconds) * 100);
-    fill.style.width = pct.toFixed(1) + '%';
-    label.textContent = `Capturando ${bandsMeta[idx - 1].nm}nm… (${idx}/${total})`;
+    let idx = ends.findIndex(e => elapsed < e);
+    if (idx < 0) idx = total - 1;
+    fill.style.width = Math.min(97, (elapsed / totalSeconds) * 100).toFixed(1) + '%';
+    show(idx);
   }, 200);
 }
 function finishCaptureProgress(ok) {
@@ -363,6 +398,27 @@ function renderGallery(images) {
   });
 }
 
+/* Galeria de fluorescência: uma imagem por etapa (sinal acima do escuro,
+   escala de cor própria de cada imagem -- mostra ONDE há emissão). */
+function renderFluorGallery(items) {
+  const el = document.getElementById('acq-fluor-gallery');
+  const title = document.getElementById('acq-fluor-title');
+  el.innerHTML = '';
+  title.style.display = items.length ? 'block' : 'none';
+  items.forEach(f => {
+    const card = document.createElement('div');
+    card.className = 'acq-band-card';
+    const t = document.createElement('div');
+    t.className = 'band-title'; t.textContent = f.label;
+    const row = document.createElement('div');
+    row.className = 'acq-pair';
+    row.appendChild(makeThumb(f.image, 'escala 0–' + f.scale_txt + ' · p99 ' + Math.round(f.p99_signal)
+    + (f.over_pct > 0.5 ? ' · ⚠ ' + f.over_pct.toLocaleString('pt-BR') + '% acima da escala' : ''), f.key));
+    card.appendChild(t); card.appendChild(row);
+    el.appendChild(card);
+  });
+}
+
 /* ── Aquisição ── */
 let acqSession = null;
 
@@ -374,12 +430,13 @@ async function acquireData(btn) {
     if (!(await streamOff())) { btn.disabled = false; btn.textContent = orig; return; }
   }
   try {
-    startCaptureProgress(BAND_META);
+    startCaptureProgress(captureStages());
     const d = await api(URLS.acqCapture);
     finishCaptureProgress(!!d.ok);
     if (!d.ok) { toast(d.error || 'Falha na aquisição'); return; }
     acqSession = d.session;
     renderGallery(d.images);
+    renderFluorGallery(d.fluor || []);
     const rgbWrap = document.getElementById('acq-rgb-wrap');
     if (d.rgb) {
       document.getElementById('acq-rgb-img').src = d.rgb;
@@ -443,6 +500,17 @@ async function doSaveAcquisition(btn) {
 }
 
 streamOn();   // stream ligado por padrão ao entrar na página
+
+/* Galeria da última aquisição: só pede as imagens DEPOIS do stream. O browser
+   abre no máximo ~6 conexões por servidor; com as imagens no src direto do
+   HTML elas pegavam a fila primeiro e o stream só começava quando todas
+   terminavam. Agora o pedido do stream sai antes, e as miniaturas vêm em
+   seguida (em JPEG reduzido, ver views.band_image_colored ?thumb=1). */
+setTimeout(() => {
+  document.querySelectorAll('img.deferred-img[data-src]').forEach(img => {
+    if (img.dataset.src) img.src = img.dataset.src;
+  });
+}, 300);
 </script>
 </body>
 </html>

@@ -83,10 +83,13 @@ urlpatterns = [
     path('parameterization/reflectance/compute/', views.param_reflectance_compute, name='param_reflectance_compute'),
     path('parameterization/reflectance/zero/', views.param_reflectance_zero, name='param_reflectance_zero'),
     path('parameterization/reflectance/mode/', views.param_refl_mode, name='param_refl_mode'),
+    path('parameterization/capture-mode/', views.param_capture_mode, name='param_capture_mode'),
+    path('parameterization/fluor-scale/', views.param_fluor_scale, name='param_fluor_scale'),
     path('parameterization/bands/auto_expose/', views.param_band_auto_expose, name='param_band_auto_expose'),
     path('parameterization/save/', views.param_save, name='param_save'),
     path('parameterization/camera/save/', views.param_camera_save, name='param_camera_save'),
     path('parameterization/notes/save/', views.param_note_save, name='param_note_save'),
+    path('parameterization/routine/save/', views.param_routine_save, name='param_routine_save'),
     path('parameterization/camera/reset/', views.param_camera_reset, name='param_camera_reset'),
 
     # Imagem de banda unica com o colormap Spectral aplicado (so exibicao,

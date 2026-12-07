@@ -258,8 +258,28 @@
             font-variant-numeric: tabular-nums; }
     .filters .btn { padding: 6px 11px; font-size: 0.78rem; }
 
+    /* Rotina de analise (etapas LED + filtro) -- reaproveita table.filters */
+    table.routine select { width: 100%; padding: 8px 10px; border: 1px solid var(--line);
+            border-radius: 8px; font-size: 0.9rem; font-family: inherit; color: var(--ink); }
+    table.routine td:first-child, table.routine th:first-child { width: 44px; }
+    table.routine td:last-child { width: 1%; white-space: nowrap; }
+    .routine-del { border-color: #ef4444; color: #ef4444; }
+    .routine-del:hover { background: rgba(239, 68, 68, 0.1); }
+    .routine-empty { color: var(--muted2); font-size: 0.85rem; padding: 12px 8px; }
+    .routine-actions { display: flex; gap: 8px; margin-top: 10px; }
+    .fluor-scale-input { width: 120px; }
+    table.fluor-scale td.num { text-align: right; }
+    .capture-mode-btn { margin-top: 6px; }
+    .btn.btn-sm { padding: 3px 10px; font-size: 0.78rem; }
+    table.routine .r-tipo { font-size: 0.85rem; min-width: 160px; }
+    table.routine .r-warn { display: block; color: #f59e0b; font-size: 0.75rem; margin-top: 3px; }
+    table.routine .r-note { display: block; color: var(--muted2); font-size: 0.72rem; margin-top: 2px; }
+    table.routine .r-exp-wrap { display: flex; align-items: center; gap: 4px; }
+    table.routine .r-exp { width: 90px; }
+    table.routine select:disabled { opacity: 0.75; }
+
     /* Iluminacao */
-    .band-row { display: grid; grid-template-columns: 13px 50px 40px 1fr 34px 64px 12px auto;
+    .band-row { display: grid; grid-template-columns: 13px 50px 40px 1fr 34px 82px 12px auto;
                 align-items: center; gap: 8px; padding: 7px 0; }
     .band-dot { width: 14px; height: 14px; border-radius: 50%; background: #d3d9e0;
                 transition: background .2s, box-shadow .2s; }
@@ -279,6 +299,9 @@
                       border: 1px solid var(--line); border-radius: 6px; background: var(--panel);
                       color: var(--ink); font-variant-numeric: tabular-nums; }
     .band-exposure:disabled { opacity: 0.45; cursor: not-allowed; }
+    .band-exp-wrap { display: flex; align-items: center; gap: 3px; min-width: 0; }
+    .band-exp-unit { font-size: 0.7rem; color: var(--muted); }
+    .band-exp-wrap .band-exposure { flex: 1; min-width: 0; width: auto; }
     .band-auto-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
                       margin: -0.3rem 0 0.9rem; }
     #band-auto-toggle { margin: 0; }
@@ -482,7 +505,7 @@
 
           <div class="cam-illum-lights">
             <h2>Iluminação (intensidade e exposição por banda)
-              <span class="info-icon" data-tip="Tempo de exposição MANUAL dessa banda (unidade 100µs, ex.: 157 = ~15,7ms). Bandas com LED/sensor mais fraco ou mais forte raramente cabem numa exposição única sem uma saturar e outra ficar escura — ajuste cada uma pra usar quase toda a faixa 0-255 sem estourar. Usado de verdade nas capturas (calibração 100%/0% e aquisição de dados), não só no preview.">?</span>
+              <span class="info-icon" data-tip="Tempo de exposição MANUAL dessa banda, em milissegundos (de 0,1 a 500 ms; o padrão da câmera é 15,7 ms). Bandas com LED/sensor mais fraco ou mais forte raramente cabem numa exposição única sem uma saturar e outra ficar escura — ajuste cada uma pra usar quase toda a faixa 0-255 sem estourar. Usado de verdade nas capturas (calibração 100%/0% e aquisição de dados), não só no preview.">?</span>
             </h2>
             <fieldset class="lock-fieldset" {% if locked %}disabled{% endif %}>
             <div class="band-auto-row">
@@ -493,6 +516,14 @@
                 <span class="info-icon" data-tip="Quando ligado, TODAS as capturas (calibração 100%/0% e aquisição de dados) ignoram o tempo de exposição configurado em cada banda e deixam a câmera decidir sozinha, banda a banda. Útil pra explorar rápido, mas o brilho pode variar entre bandas e entre capturas — prejudica a comparação de reflectância. Desligue e ajuste cada banda manualmente antes de calibrar de verdade.">?</span>
               </label>
             </div>
+            <p class="illum-note capture-mode-note">
+              Modo de captura: <strong>{{ capture_mode_label }}</strong>.
+              {% if capture_yuyv %}A exposição vale de verdade até {{ refl_max_exposure_ms }} ms, e a prévia (stream) mostra o mesmo brilho da captura. Precisa de mais luz? Aumente a intensidade do LED.
+              {% else %}A câmera corta a exposição em ~10 ms, mesmo com um valor maior no campo.{% endif %}
+              {% if locked %}<br><small>Para trocar de modo, crie um projeto novo (este já tem aquisições).</small>
+              {% else %}<button type="button" class="btn btn-sm capture-mode-btn" onclick="setCaptureMode('{% if capture_yuyv %}mjpg{% else %}yuyv{% endif %}')">
+                {% if capture_yuyv %}Voltar ao modo antigo (MJPG){% else %}Usar modo sem compressão (até 40 ms){% endif %}</button>{% endif %}
+            </p>
             {% for b in bands %}
             <div class="band-row" data-nm="{{ b.nm }}" style="--c: {{ b.color }}">
               <span class="band-dot"></span>
@@ -501,9 +532,12 @@
               <input type="range" class="band-slider" min="0" max="255" value="{{ b.intensity }}"
                      oninput="onBand('{{ b.nm }}', this.value)">
               <span class="band-pct">0%</span>
-              <input type="number" class="band-exposure" min="1" max="5000" step="1"
-                     value="{{ b.exposure_time_absolute }}" title="Exposição manual (100µs)"
-                     {% if cam.auto_exposure %}disabled{% endif %}>
+              <span class="band-exp-wrap">
+                <input type="number" class="band-exposure" min="0.1" max="{{ refl_max_exposure_ms }}" step="0.1"
+                       value="{{ b.exposure_ms }}" title="Exposição manual (ms) — de 0,1 a {{ refl_max_exposure_ms }} ms"
+                       {% if cam.auto_exposure %}disabled{% endif %}>
+                <span class="band-exp-unit">ms</span>
+              </span>
               <span class="band-timer"></span>
               <button class="btn btn-primary band-save" onclick="salvarBanda('{{ b.nm }}')">Salvar</button>
             </div>
@@ -618,6 +652,47 @@
         <textarea id="note-text" rows="4" placeholder="Ex.: LED 660 com exposição alta por causa da semente escura; filtro 3 testado com pouca luz..." style="width:100%;margin:0.5rem 0;">{{ project.param_note }}</textarea>
         <button class="btn btn-primary" onclick="saveNote()" {% if not project %}disabled{% endif %}>Salvar observação</button>
       </div>
+
+      <div class="card" id="routine-card">
+        <h2>Rotina de análise</h2>
+        <p class="hint">A aquisição de dados executa estas etapas. Filtro <strong>Vazio</strong> = reflectância (as 8 bandas, calibradas pelo branco e escuro — etapa 1, fixa). Qualquer outro filtro = <strong>fluorescência</strong>: LED em brilho máximo, câmera sem compressão, e o valor salvo é o sinal acima do escuro por segundo (não usa o branco). A exposição da fluorescência é o tempo total: a câmera faz quadros de até {{ fluor_frame_max_ms|floatformat:"-1" }} ms e tira a média.</p>
+        <fieldset class="lock-fieldset" {% if locked %}disabled{% endif %}>
+        <table class="filters routine">
+          <thead><tr><th>Etapa</th><th>LED</th><th>Filtro</th><th>Tipo</th><th>Exposição</th><th></th></tr></thead>
+          <tbody id="routine-body"></tbody>
+        </table>
+        <div class="routine-actions">
+          <button class="btn" type="button" onclick="addRoutineStep()">+ Adicionar etapa</button>
+          <button class="btn btn-primary" type="button" onclick="saveRoutine(this)">Salvar rotina</button>
+        </div>
+        </fieldset>
+        {{ routine_steps|json_script:"routine-data" }}
+      </div>
+
+      <div class="card" id="fluor-scale-card">
+        <h2>Escala de exibição da fluorescência</h2>
+        <p class="hint">Quantas contagens/s viram o topo da escala de cor em cada canal. É a mesma para todas as imagens do canal, então a mesma cor = a mesma intensidade (como a reflectância, que é sempre 0–100%). Só muda as imagens, nunca os valores medidos — pode ajustar a qualquer momento. Em branco = automática (maior brilho entre as aquisições salvas, com 20% de folga), definida na primeira aquisição do canal.</p>
+        {% if fluor_scale_rows %}
+        <table class="filters fluor-scale">
+          <thead><tr><th>Canal</th><th>Aquisições</th><th>Escala máx. (contagens/s)</th><th></th></tr></thead>
+          <tbody>
+            {% for r in fluor_scale_rows %}
+            <tr data-key="{{ r.key }}">
+              <td>{{ r.label }}</td>
+              <td class="num">{{ r.n }}</td>
+              <td><input type="number" class="fluor-scale-input" min="1" step="any" value="{{ r.scale|default_if_none:''|stringformat:'s' }}" placeholder="automática"></td>
+              <td><button type="button" class="btn btn-sm" onclick="this.closest('tr').querySelector('input').value=''; saveFluorScale(this)" title="Recalcula pela maior intensidade entre as aquisições salvas">Auto</button></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+        <div class="routine-actions">
+          <button class="btn btn-primary" type="button" onclick="saveFluorScale(this)">Salvar escalas</button>
+        </div>
+        {% else %}
+        <p class="routine-empty">Nenhuma etapa de fluorescência na rotina ainda.</p>
+        {% endif %}
+      </div>
     </div><!-- /page-body -->
   </main>
 
@@ -638,6 +713,9 @@ const URLS = {
   reflZero: "{% url 'param_reflectance_zero' %}",
   reflMode: "{% url 'param_refl_mode' %}",
   noteSave: "{% url 'param_note_save' %}",
+  routineSave: "{% url 'param_routine_save' %}",
+  captureMode: "{% url 'param_capture_mode' %}",
+  fluorScale: "{% url 'param_fluor_scale' %}",
   save:     "{% url 'param_save' %}",
   streamStop: "{% url 'video_feed_stop' %}",
   camSave:  "{% url 'param_camera_save' %}",
@@ -681,6 +759,196 @@ function saveNote() {
     if (!d.ok) { toast(d.error || 'Erro ao salvar observação'); return; }
     toast('Observação salva ✓');
   }).catch(() => toast('Erro ao salvar observação'));
+}
+
+/* ── Rotina de análise (etapas LED + filtro) ──
+   As opções de filtro usam os nomes ATUAIS da tabela de Filtros (lidos da
+   página na hora de montar), pra quem renomear um filtro ver o nome novo. */
+const ROUTINE_LEDS = [{ value: 'all', label: 'Reflectância (todos os comprimentos de onda)' }]
+  .concat([{% for b in bands %}'{{ b.nm }}'{% if not forloop.last %}, {% endif %}{% endfor %}]
+    .map(nm => ({ value: nm, label: nm + ' nm' })));
+
+const EMPTY_FILTER = '{{ empty_filter_index }}';                 // posição do filtro "Vazio"
+const FLUOR_DEFAULT_MS = {{ fluor_default_exposure_ms|stringformat:"d" }};
+const FLUOR_MAX_MS = {{ fluor_max_exposure_ms|stringformat:"d" }};
+const FLUOR_FRAME_MAX_MS = {{ fluor_frame_max_ms|stringformat:"s" }};
+const CUTOFF_MARGIN_NM = {{ led_cutoff_margin_nm }};
+const ALL_LED_NMS = ROUTINE_LEDS.filter(l => l.value !== 'all').map(l => Number(l.value));
+
+function routineFilterOptions() {
+  return [...document.querySelectorAll('table.filters:not(.routine) tbody tr[data-index]')].map(tr => {
+    const idx = tr.dataset.index;
+    const name = tr.querySelector('.f-name').value.trim() || 'Nenhum filtro relacionado';
+    return { value: idx, label: idx + ' — ' + name, name };
+  });
+}
+// corte do filtro pelo nome ("Passa Alta 700nm" -> 700), igual ao backend
+function filterCutoff(name) {
+  const m = /(\d{3,4})\s*nm/i.exec(name || '') || /\b(\d{3,4})\b/.exec(name || '');
+  return m ? Number(m[1]) : null;
+}
+// quantos quadros a câmera vai fazer pra um tempo total (mesma conta do backend)
+function fluorPlan(totalMs) {
+  const n = Math.max(1, Math.ceil(totalMs / FLUOR_FRAME_MAX_MS));
+  return { n, frameMs: Math.round(totalMs / n * 10) / 10 };
+}
+
+/* Atualiza Tipo/Exposição/aviso de uma linha conforme LED + filtro. */
+function refreshRoutineRow(tr) {
+  const led = tr.querySelector('.r-led').value;
+  const filt = tr.querySelector('.r-filter').value;
+  const opt = routineFilterOptions().find(o => o.value === filt);
+  const tipo = tr.querySelector('.r-tipo');
+  const expWrap = tr.querySelector('.r-exp-wrap');
+  const isFirst = tr === document.querySelector('#routine-body tr.routine-row');
+  if (filt === EMPTY_FILTER) {
+    tipo.innerHTML = (led === 'all' || isFirst) ? 'Reflectância'
+      : 'Reflectância <span class="r-note">(já incluída na etapa 1 — será ignorada)</span>';
+    expWrap.style.visibility = 'hidden';
+    return;
+  }
+  expWrap.style.visibility = 'visible';
+  const cutoff = filterCutoff(opt && opt.name);
+  const leds = led === 'all' ? ALL_LED_NMS : [Number(led)];
+  const bad = cutoff ? leds.filter(nm => nm >= cutoff - CUTOFF_MARGIN_NM) : [];
+  let html = 'Fluorescência';
+  if (bad.length) {
+    html += `<span class="r-warn">⚠ ${bad.join(', ')} nm ${bad.length > 1 ? 'estão' : 'está'} perto ou acima do corte de ${cutoff} nm: a luz do próprio LED passa pelo filtro, não é fluorescência.</span>`;
+  }
+  const ms = Number(tr.querySelector('.r-exp').value) || FLUOR_DEFAULT_MS;
+  const p = fluorPlan(ms);
+  html += `<span class="r-note">${p.n} quadro${p.n > 1 ? 's' : ''} de ${String(p.frameMs).replace('.', ',')} ms${led === 'all' ? ' · 8 LEDs' : ''}</span>`;
+  tipo.innerHTML = html;
+}
+
+function makeSelect(cls, options, selected) {
+  const sel = document.createElement('select');
+  sel.className = cls;
+  options.forEach(o => {
+    const opt = document.createElement('option');
+    opt.value = o.value; opt.textContent = o.label;
+    if (String(o.value) === String(selected)) opt.selected = true;
+    sel.appendChild(opt);
+  });
+  return sel;
+}
+
+function renumberRoutine() {
+  const rows = document.querySelectorAll('#routine-body tr.routine-row');
+  rows.forEach((tr, i) => { tr.querySelector('.fidx').textContent = i + 1; });
+  const empty = document.getElementById('routine-empty');
+  if (rows.length === 0 && !empty) {
+    const tr = document.createElement('tr'); tr.id = 'routine-empty';
+    tr.innerHTML = '<td colspan="6" class="routine-empty">Nenhuma etapa. Clique em “+ Adicionar etapa”.</td>';
+    document.getElementById('routine-body').appendChild(tr);
+  } else if (rows.length > 0 && empty) {
+    empty.remove();
+  }
+}
+
+function addRoutineStep(step) {
+  const body = document.getElementById('routine-body');
+  const isFirst = !body.querySelector('tr.routine-row');
+  // etapa 1 é sempre Reflectância (todos) no Vazio; novas etapas já nascem
+  // como fluorescência (365 nm no primeiro filtro que não é o Vazio)
+  if (isFirst) step = { led: 'all', filter: EMPTY_FILTER };
+  if (!step) {
+    const other = routineFilterOptions().find(o => o.value !== EMPTY_FILTER);
+    step = { led: '365', filter: other ? other.value : EMPTY_FILTER, exposure_ms: FLUOR_DEFAULT_MS };
+  }
+  const tr = document.createElement('tr'); tr.className = 'routine-row';
+  const tdIdx = document.createElement('td'); tdIdx.innerHTML = '<div class="fidx"></div>';
+  const tdLed = document.createElement('td'); tdLed.appendChild(makeSelect('r-led', ROUTINE_LEDS, step.led));
+  const tdFil = document.createElement('td'); tdFil.appendChild(makeSelect('r-filter', routineFilterOptions(), step.filter));
+  const tdTipo = document.createElement('td'); tdTipo.className = 'r-tipo';
+  const tdExp = document.createElement('td');
+  tdExp.innerHTML = '<span class="r-exp-wrap"><input type="number" class="r-exp" min="1" max="' + FLUOR_MAX_MS +
+    '" step="1"><span class="band-exp-unit">ms</span></span>';
+  tdExp.querySelector('.r-exp').value = step.exposure_ms || FLUOR_DEFAULT_MS;
+  const tdDel = document.createElement('td');
+  if (isFirst) {
+    // fixa: não dá pra trocar nem remover
+    tdLed.querySelector('select').disabled = true;
+    tdFil.querySelector('select').disabled = true;
+    tdDel.innerHTML = '<span class="r-note" title="A etapa de reflectância é obrigatória">fixa</span>';
+  } else {
+    const del = document.createElement('button');
+    del.className = 'btn routine-del'; del.type = 'button'; del.title = 'Remover etapa'; del.textContent = '✕';
+    del.onclick = () => { tr.remove(); renumberRoutine(); };
+    tdDel.appendChild(del);
+  }
+  tr.append(tdIdx, tdLed, tdFil, tdTipo, tdExp, tdDel);
+  tr.querySelectorAll('select, input').forEach(el =>
+    el.addEventListener(el.tagName === 'INPUT' ? 'input' : 'change', () => refreshRoutineRow(tr)));
+  body.appendChild(tr);
+  renumberRoutine();
+  refreshRoutineRow(tr);
+}
+
+async function saveRoutine(btn) {
+  const steps = [...document.querySelectorAll('#routine-body tr.routine-row')].map(tr => {
+    const filter = tr.querySelector('.r-filter').value;
+    return {
+      led: tr.querySelector('.r-led').value,
+      filter: parseInt(filter),
+      exposure_ms: filter === EMPTY_FILTER ? null : Number(tr.querySelector('.r-exp').value) || FLUOR_DEFAULT_MS,
+    };
+  });
+  const orig = btn.textContent; btn.disabled = true; btn.textContent = 'Salvando…';
+  try {
+    const d = await apiJSON(URLS.routineSave, { steps });
+    toast(d.ok ? `Rotina salva ✓ (${d.count} etapa${d.count === 1 ? '' : 's'})` : (d.error || 'Erro ao salvar rotina'));
+  } catch (e) {
+    toast('Erro ao salvar rotina');
+  } finally {
+    btn.disabled = false; btn.textContent = orig;
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  JSON.parse(document.getElementById('routine-data').textContent).forEach(s => addRoutineStep(s));
+  renumberRoutine();
+  // renomeou um filtro na tabela de cima -> atualiza o texto das opções da rotina
+  document.querySelectorAll('table.filters:not(.routine) .f-name').forEach(inp =>
+    inp.addEventListener('input', () => {
+      const opts = routineFilterOptions();
+      document.querySelectorAll('#routine-body .r-filter').forEach(sel =>
+        [...sel.options].forEach((o, i) => { o.textContent = opts[i].label; }));
+      document.querySelectorAll('#routine-body tr.routine-row').forEach(refreshRoutineRow);
+    }));
+});
+
+async function setCaptureMode(mode) {
+  const msg = (mode === 'yuyv'
+      ? 'Usar o modo sem compressão (exposição real até 40 ms)?'
+      : 'Voltar ao modo antigo (MJPG)? Nesse modo a câmera corta a exposição em ~10 ms.')
+    + ({{ has_refl_calibration|yesno:"true,false" }}
+      ? '\n\nAs calibrações 100% e 0% deste projeto foram feitas no modo atual e serão APAGADAS — refaça depois de trocar.' : '');
+  if (!confirm(msg)) return;
+  try {
+    const d = await apiJSON(URLS.captureMode, { mode });
+    if (!d.ok) { toast(d.error || 'Erro ao trocar o modo de captura'); return; }
+    location.reload();
+  } catch (e) { toast('Erro ao trocar o modo de captura'); }
+}
+
+async function saveFluorScale(btn) {
+  const scales = {};
+  document.querySelectorAll('#fluor-scale-card tr[data-key]').forEach(tr => {
+    const v = tr.querySelector('input').value.trim();
+    scales[tr.dataset.key] = v === '' ? null : v;
+  });
+  btn.disabled = true;
+  try {
+    const d = await apiJSON(URLS.fluorScale, { scales });
+    if (!d.ok) { toast(d.error || 'Erro ao salvar escalas'); return; }
+    document.querySelectorAll('#fluor-scale-card tr[data-key]').forEach(tr => {
+      const v = d.scales[tr.dataset.key];
+      tr.querySelector('input').value = v == null ? '' : v;
+    });
+    toast(d.changed.length ? 'Escalas salvas ✓ — imagens regravadas' : 'Escalas salvas ✓');
+  } catch (e) { toast('Erro ao salvar escalas'); }
+  finally { btn.disabled = false; }
 }
 
 function apiJSON(url, obj) {
@@ -1233,8 +1501,9 @@ function apagarTodos() {
 /* ── Salvar ── */
 function salvarBanda(nm) {
   const intensity = bandIntensity(nm);
-  const exposure_time_absolute = Math.max(1, Math.min(5000,
-    Number(bandRow(nm).querySelector('.band-exposure').value) || 157));
+  // tela em ms; a câmera/banco usam unidades de 0,1 ms (1 ms = 10)
+  const ms = Number(String(bandRow(nm).querySelector('.band-exposure').value).replace(',', '.')) || 15.7;
+  const exposure_time_absolute = Math.max(1, Math.min({{ refl_max_exposure_units|stringformat:"d" }}, Math.round(ms * 10)));
   apiJSON(URLS.save, { bands: [{ nm, intensity, exposure_time_absolute }] })
     .then(() => {
       toast(nm + 'nm salvo ✓');

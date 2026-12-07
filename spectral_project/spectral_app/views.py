@@ -4,9 +4,13 @@ from django.shortcuts import render, redirect
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.views.decorators.csrf import csrf_exempt
-from django.http import StreamingHttpResponse, JsonResponse, FileResponse, HttpResponse, Http404
+from django.http import (StreamingHttpResponse, JsonResponse, FileResponse, HttpResponse, Http404,
+                         HttpResponseNotModified)
+from django.utils.http import http_date
+from django.views.static import was_modified_since
 from django.core.files.base import ContentFile
 from django.conf import settings
+from django.db import transaction
 from django.db.models import Max
 from django.utils import timezone
 
@@ -15,7 +19,7 @@ from .camera_functions import ArducamCamera
 from .models import (FilterPosition, BandParameter, GeometricCalibration,
                      ReflectanceCalibration, ReflectanceZeroCalibration,
                      DataAcquisition, ROIMeasurement, Project, Annotation, CameraSettings,
-                     DEFAULT_FILTER_NAME)
+                     DEFAULT_FILTER_NAME, RoutineStep, ROUTINE_LED_ALL)
 import os
 import shutil
 import tempfile
@@ -310,7 +314,7 @@ def _apply_band_exposure(project, nm):
     if cam and cam.auto_exposure:
         return
     bp = BandParameter.objects.filter(project=project, nm=nm).first()
-    exposure = bp.exposure_time_absolute if bp else 157
+    exposure = min(bp.exposure_time_absolute if bp else 157, _max_refl_exposure(project))
     camera.apply_controls({"auto_exposure": 1, "exposure_time_absolute": exposure})
 
 
@@ -703,6 +707,41 @@ def _home_nolock(pi):
     return found
 
 
+class FilterMoveError(Exception):
+    pass
+
+
+def _goto_filter_nolock(pi, target_steps, home):
+    """Leva a roda ate `target_steps` (FilterPosition.steps -- passos a partir
+    do fim de curso, negativos = sentido contrario ao homing). home=True vai
+    primeiro ao fim de curso (a PRIMEIRA posicao de uma rotina sempre faz
+    isso, pra partir de uma referencia certa); home=False anda so a DIFERENCA
+    a partir da posicao atual (A -> B direto, sem voltar ao fim de curso).
+    Chamar com _motor_lock, LEDs apagados e a camera fechada."""
+    if home and not _home_nolock(pi):
+        raise FilterMoveError("Fim de curso não encontrado — verifique a roda de filtros.")
+    delta = int(target_steps) - _pos_steps()
+    if delta:
+        # horario aumenta a posicao (vai pro lado do fim de curso)
+        _girar_nolock(pi, delta > 0, abs(delta))
+
+
+def _goto_filter(pi, filter_pos, home):
+    """_goto_filter_nolock com toda a seguranca em volta: apaga LEDs (espera
+    MOTOR_SAFETY_DELAY so se havia algo aceso), fecha a camera e trava o motor."""
+    _prepare_motor_move(pi)
+    camera.release()
+    with _motor_lock:
+        _goto_filter_nolock(pi, filter_pos.steps, home)
+    time.sleep(0.3)  # deixa a vibracao da roda assentar antes de fotografar
+
+
+def _empty_filter(project):
+    """FilterPosition do filtro Vazio do projeto (ver _empty_filter_index)."""
+    _ensure_param_rows(project)
+    return FilterPosition.objects.get(project=project, index=_empty_filter_index(project))
+
+
 # ─────────────────────────────────────────────────────────────
 # Views basicas
 # ─────────────────────────────────────────────────────────────
@@ -765,6 +804,9 @@ def video_feed(request):
     if not _stop_active_stream():
         return JsonResponse({"ok": False,
                              "error": "O stream anterior ainda está encerrando."}, status=503)
+    # stream no MESMO formato das capturas do projeto: no YUYV a prévia mostra
+    # o brilho real da exposição escolhida (no MJPG ela é cortada em ~10 ms)
+    _use_capture_mode(_get_active_project(request))
     _apply_camera_settings(_get_active_project(request))
     state = {"stop": threading.Event(), "finished": threading.Event()}
     with _stream_state_lock:
@@ -956,9 +998,11 @@ def tests_capture(request):
 # ja existente, so o que for criado dai em diante.
 FILTER_DEFAULTS = {
     1: {"name": "Vazio", "steps": -125},
-    2: {"name": "Passa Alta 650nm", "steps": -500},
-    3: {"name": "Passa Alta 670nm", "steps": -875},
-    4: {"name": "Passa Alta 720nm", "steps": -1250},
+    2: {"name": "Passa Alta 420nm", "steps": -500},
+    3: {"name": "Passa Alta 650nm", "steps": -875},
+    4: {"name": "Passa Alta 670nm", "steps": -1250},
+    5: {"name": "Passa Alta 700nm", "steps": -1625},
+    6: {"name": "Passa Alta 720nm", "steps": -2000},
 }
 
 # Intensidade default das 8 bandas de LED (0-255, PWM dutycycle): nasce em
@@ -969,8 +1013,7 @@ BAND_DEFAULT_INTENSITY = 255
 
 def _ensure_param_rows(project):
     """Garante 6 filtros e as 8 bandas no banco PRA ESSE PROJETO (idempotente).
-    Filtros 1-4 nascem com FILTER_DEFAULTS; 5-6 (sem default fisico ainda)
-    nascem com steps=0. Bandas nascem em BAND_DEFAULT_INTENSITY (100%) --
+    Os 6 filtros nascem com FILTER_DEFAULTS. Bandas nascem em BAND_DEFAULT_INTENSITY (100%) --
     projetos clonados de outro nunca passam por aqui vazios, ver
     _clone_param_rows em project_create."""
     for i in range(1, 7):
@@ -979,6 +1022,19 @@ def _ensure_param_rows(project):
     for order, nm in enumerate(LED_BANDS):
         BandParameter.objects.get_or_create(project=project, nm=nm,
                                             defaults={"order": order, "intensity": BAND_DEFAULT_INTENSITY})
+    # Rotina de analise: todo projeto comeca com a etapa padrao de
+    # reflectancia (todos os LEDs, sem filtro). So entra se o projeto nao
+    # tiver NENHUMA etapa -- rotina clonada de outro projeto fica como veio.
+    if not RoutineStep.objects.filter(project=project).exists():
+        RoutineStep.objects.create(project=project, order=1, led=ROUTINE_LED_ALL,
+                                   filter_index=_empty_filter_index(project))
+
+
+def _empty_filter_index(project):
+    """Posicao do filtro "Vazio" (sem filtro) do projeto, pelo nome; 1 se
+    nenhuma posicao tiver esse nome (no FILTER_DEFAULTS o Vazio e a 1)."""
+    f = FilterPosition.objects.filter(project=project, name__iexact="vazio").order_by("index").first()
+    return f.index if f else 1
 
 
 def _band_capture_params(project):
@@ -990,6 +1046,31 @@ def _band_capture_params(project):
     return {b.nm: b for b in BandParameter.objects.filter(project=project)}
 
 
+REFL_YUYV_MAX_EXPOSURE = 400   # 40 ms: acima disso a camera nao clareia mais (medido)
+REFL_MJPG_MAX_EXPOSURE = 5000  # campo livre no modo antigo (na pratica vira ~10 ms)
+
+
+def _is_yuyv(project):
+    return bool(project) and project.capture_mode == Project.CaptureMode.YUYV
+
+
+def _max_refl_exposure(project):
+    """Maior exposicao (0,1 ms) aceita pra reflectancia nesse projeto."""
+    return REFL_YUYV_MAX_EXPOSURE if _is_yuyv(project) else REFL_MJPG_MAX_EXPOSURE
+
+
+def _use_capture_mode(project):
+    """Poe a camera no formato do projeto (ver Project.capture_mode) antes de
+    stream/captura de reflectancia."""
+    camera.set_fourcc("YUYV" if _is_yuyv(project) else "MJPG")
+
+
+def exposure_units_to_ms_str(units):
+    """Exposicao da camera (exposure_time_absolute, unidades de 0,1 ms) ->
+    texto em ms pra tela, ex.: 157 -> "15.7", 5000 -> "500"."""
+    return f"{units / 10:.1f}".rstrip("0").rstrip(".")
+
+
 def _capture_exposure(cam, bp):
     """Exposicao a usar numa captura de verdade: None (automatico) se o
     toggle "Exposicao automatica" (CameraSettings.auto_exposure, card
@@ -998,7 +1079,9 @@ def _capture_exposure(cam, bp):
     banda. Desligado (padrao), usa o tempo manual configurado pra essa banda."""
     if cam and cam.auto_exposure:
         return None
-    return bp.exposure_time_absolute if bp else None
+    if not bp:
+        return None
+    return min(bp.exposure_time_absolute, _max_refl_exposure(cam.project if cam else None))
 
 
 @login_required
@@ -1012,6 +1095,11 @@ def parameterization(request):
               "intensity": bparams[nm].intensity if nm in bparams else 0,
               "exposure_time_absolute": bparams[nm].exposure_time_absolute if nm in bparams else 157}
              for nm in LED_BANDS]
+    for b in bands:
+        # a tela mostra em ms; banco/camera seguem em unidades de 0,1 ms.
+        # String com ponto (nao virgula) -- o <input type=number> nao aceita
+        # o numero localizado em pt-BR.
+        b["exposure_ms"] = exposure_units_to_ms_str(b["exposure_time_absolute"])
     cal = GeometricCalibration.objects.filter(project=project).first()   # calibracao mais recente DESSE projeto
     refl = ReflectanceCalibration.objects.filter(project=project).first()
     refl0 = ReflectanceZeroCalibration.objects.filter(project=project).first()
@@ -1028,7 +1116,235 @@ def parameterization(request):
                    "refl_stale": refl_stale, "refl0_stale": refl0_stale,
                    "refl_image_url": refl_image_url, "refl0_image_url": refl0_image_url,
                    "refl_mode": project.refl_mode, "pixel_cal_ok": _pixel_cal_ok(refl, refl0),
-                   "locked": _project_locked(project)})
+                   "locked": _project_locked(project),
+                   "routine_steps": [{"led": s.led, "filter": s.filter_index, "exposure_ms": s.exposure_ms}
+                                     for s in RoutineStep.objects.filter(project=project)],
+                   "empty_filter_index": _empty_filter_index(project),
+                   "capture_yuyv": _is_yuyv(project),
+                   "capture_mode_label": project.get_capture_mode_display(),
+                   "refl_max_exposure_units": _max_refl_exposure(project),
+                   "refl_max_exposure_ms": exposure_units_to_ms_str(_max_refl_exposure(project)),
+                   "fluor_default_exposure_ms": FLUOR_DEFAULT_EXPOSURE_MS,
+                   "fluor_max_exposure_ms": FLUOR_MAX_EXPOSURE_MS,
+                   "fluor_frame_max_ms": ArducamCamera.FLUOR_FRAME_MAX / 10,
+                   "led_cutoff_margin_nm": LED_CUTOFF_MARGIN_NM,
+                   "has_refl_calibration": bool(refl or refl0),
+                   "fluor_scale_rows": _fluor_scale_rows(project)})
+
+
+def _fluor_scale_rows(project):
+    """Canais de fluorescencia do projeto (rotina + aquisicoes ja salvas) com
+    a escala de exibicao atual -- linhas do cartao da Parametrizacao."""
+    if not project:
+        return []
+    _ensure_fluor_scales(project)
+    rows, seen = [], set()
+    n_by_key = {}
+    for acq in DataAcquisition.objects.filter(project=project).exclude(folder=""):
+        for m in (acq.fluorescence or []):
+            n_by_key[m["key"]] = n_by_key.get(m["key"], 0) + 1
+            if m["key"] not in seen:
+                seen.add(m["key"])
+                rows.append({"key": m["key"], "label": _fluor_label(m)})
+    for e in _routine_fluor_plan(project):
+        if e["key"] not in seen:
+            seen.add(e["key"])
+            rows.append({"key": e["key"], "label": _fluor_label(e)})
+    for r in rows:
+        r["scale"] = _fluor_scale_of(project, r["key"])
+        r["n"] = n_by_key.get(r["key"], 0)
+    return rows
+
+
+@login_required
+def param_fluor_scale(request):
+    """Escala de EXIBICAO da fluorescencia por canal (Project.fluor_scale).
+    Body: {"scales": {key: numero | null}} -- null = automatica (maior p99,9
+    das aquisicoes salvas, com folga). So muda as imagens (PNGs regravados),
+    nunca os valores medidos -- por isso NAO e travado junto com o projeto."""
+    if request.method != 'POST':
+        return JsonResponse({"error": "POST"}, status=405)
+    project = _get_active_project(request)
+    if not project:
+        return JsonResponse({"ok": False, "error": "Selecione um projeto na Home."}, status=400)
+    data = (json.loads(request.body or "{}")).get("scales") or {}
+    scales = dict(project.fluor_scale or {})
+    changed = []
+    for key, val in data.items():
+        if not re.fullmatch(r"\d+_[A-Za-z0-9]+", str(key)):
+            continue
+        if val in (None, ""):
+            new = _fluor_auto_scale(project, key)
+            if new is None:
+                scales.pop(key, None)   # sem aquisicao ainda: define na 1a
+        else:
+            try:
+                new = float(val)
+            except (TypeError, ValueError):
+                return JsonResponse({"ok": False, "error": f"Escala inválida em {key}."}, status=400)
+            if not (0 < new <= 1e7):
+                return JsonResponse({"ok": False, "error": f"Escala de {key} fora da faixa (maior que 0)."}, status=400)
+        if new is not None and scales.get(key) != new:
+            scales[key] = new
+            changed.append(key)
+    project.fluor_scale = scales
+    project.save(update_fields=["fluor_scale"])
+    _rerender_fluor_pngs(project, changed)
+    return JsonResponse({"ok": True, "scales": scales, "changed": changed})
+
+
+@login_required
+@require_unlocked
+def param_capture_mode(request):
+    """Troca o modo de captura da reflectancia (Project.capture_mode). So
+    enquanto o projeto nao tem aquisicao (require_unlocked). As calibracoes
+    100%/0% feitas no outro modo deixam de valer (brilho diferente) e sao
+    apagadas; exposicoes das bandas acima do novo limite sao cortadas nele."""
+    if request.method != 'POST':
+        return JsonResponse({"error": "POST"}, status=405)
+    project = _get_active_project(request)
+    if not project:
+        return JsonResponse({"ok": False, "error": "Selecione um projeto na Home."}, status=400)
+    mode = (json.loads(request.body or "{}")).get("mode")
+    if mode not in Project.CaptureMode.values:
+        return JsonResponse({"ok": False, "error": "Modo inválido."}, status=400)
+    if mode == project.capture_mode:
+        return JsonResponse({"ok": True, "mode": mode, "cleared": False})
+    with transaction.atomic():
+        cleared = (ReflectanceCalibration.objects.filter(project=project).delete()[0]
+                   + ReflectanceZeroCalibration.objects.filter(project=project).delete()[0]) > 0
+        project.capture_mode = mode
+        project.save(update_fields=["capture_mode"])
+        top = _max_refl_exposure(project)
+        BandParameter.objects.filter(project=project, exposure_time_absolute__gt=top).update(
+            exposure_time_absolute=top, updated=timezone.now())
+    _use_capture_mode(project)
+    return JsonResponse({"ok": True, "mode": mode, "cleared": cleared})
+
+
+# ── Rotina de analise: reflectancia x fluorescencia ──────────────────────────
+# Etapa com filtro "Vazio" = reflectancia (as 8 bandas, calibradas com o
+# branco/escuro -- a etapa 1, obrigatoria). Etapa com qualquer outro filtro =
+# FLUORESCENCIA: o filtro passa-alta bloqueia a luz do LED e so deixa passar a
+# emissao (comprimento de onda maior). Nao da pra dividir pelo branco (o alvo
+# branco nao fluoresce -> divide por ~0); o valor salvo e (aceso - escuro)
+# por segundo de exposicao, ver _capture_fluorescence.
+FLUOR_DEFAULT_EXPOSURE_MS = 500
+FLUOR_MAX_EXPOSURE_MS = 10000
+# LED a menos de LED_CUTOFF_MARGIN_NM do corte do filtro (ou acima dele) nao
+# mede fluorescencia: a propria luz do LED (que tem cauda espectral) passa
+# pelo filtro. A tela avisa; a captura nao bloqueia (pode ser teste proposital).
+LED_CUTOFF_MARGIN_NM = 20
+
+
+def _filter_cutoff_nm(name):
+    """Corte do filtro lido do nome, ex.: "Passa Alta 700nm" -> 700. None se
+    o nome nao tiver um numero de 3-4 digitos."""
+    m = re.search(r'(\d{3,4})\s*nm', name or "", re.I) or re.search(r'\b(\d{3,4})\b', name or "")
+    return int(m.group(1)) if m else None
+
+
+def _is_empty_filter(f):
+    return bool(f) and (f.name or "").strip().lower() == "vazio"
+
+
+def _fluor_key(led, f):
+    """Nome do canal de fluorescencia, ex.: LED 365 + filtro de 700nm -> "365_F700"
+    (ou "365_P3", pela posicao, se o nome do filtro nao tiver o corte)."""
+    cutoff = _filter_cutoff_nm(f.name)
+    return f"{led}_F{cutoff}" if cutoff else f"{led}_P{f.index}"
+
+
+def _fluor_label(entry):
+    filt = f"filtro {entry['cutoff_nm']}nm" if entry.get("cutoff_nm") else entry.get("filter_name") or f"posição {entry['filter_index']}"
+    return f"{entry['led']}nm → {filt}"
+
+
+def _routine_fluor_plan(project):
+    """Etapas de FLUORESCENCIA da rotina do projeto, ja expandidas (LED "all"
+    com filtro vira 8 canais) e sem repeticao (mesmo LED + mesmo filtro so
+    uma vez, valendo a primeira). Etapas com filtro Vazio ficam de fora: a
+    reflectancia das 8 bandas ja e sempre capturada (etapa 1). Cada item:
+    {key, led, filter_index, filter_name, filter_steps, cutoff_nm, exposure_ms}."""
+    filters = {f.index: f for f in FilterPosition.objects.filter(project=project)}
+    plan, seen = [], set()
+    for s in RoutineStep.objects.filter(project=project):
+        f = filters.get(s.filter_index)
+        if f is None or _is_empty_filter(f):
+            continue
+        leds = list(LED_BANDS) if s.led == ROUTINE_LED_ALL else [s.led]
+        for led in leds:
+            if led not in LED_BANDS:
+                continue
+            key = _fluor_key(led, f)
+            if key in seen:
+                continue
+            seen.add(key)
+            plan.append({"key": key, "led": led, "filter_index": f.index, "filter_name": f.name,
+                         "filter_steps": f.steps, "cutoff_nm": _filter_cutoff_nm(f.name),
+                         "exposure_ms": float(s.exposure_ms or FLUOR_DEFAULT_EXPOSURE_MS)})
+    return plan
+
+
+def _fluor_step_seconds(exposure_ms):
+    """Estimativa do tempo de UMA etapa de fluorescencia (escuro + aceso a
+    ~10 quadros/s no YUYV, mais abertura da camera) -- so pra barra de
+    progresso da tela."""
+    _units, n = ArducamCamera.fluor_plan(round(exposure_ms * 10))
+    return round(1.5 + (2 * n + 2 * ArducamCamera.FLUOR_DISCARD) * 0.1, 1)
+
+
+@login_required
+@require_unlocked
+def param_routine_save(request):
+    """Salva a rotina de etapas do projeto ativo, substituindo a anterior
+    inteira. Corpo: {"steps": [{"led": "all"|"365"|..., "filter": 1..6,
+    "exposure_ms": num (so fluorescencia)}, ...]}, na ordem de execucao.
+
+    A etapa 1 e obrigatoria e fixa: Reflectancia (todos os LEDs) no filtro
+    Vazio -- e dela que saem as 8 bandas calibradas que o resto do app usa.
+    Como a aquisicao executa a rotina, ela trava junto com o resto da
+    parametrizacao (@require_unlocked)."""
+    if request.method != 'POST':
+        return JsonResponse({"error": "POST"}, status=405)
+    project = _get_active_project(request)
+    if not project:
+        return JsonResponse({"ok": False, "error": "Selecione um projeto na Home."}, status=400)
+    try:
+        raw_steps = json.loads(request.body or "{}").get("steps") or []
+    except (ValueError, AttributeError):
+        return JsonResponse({"ok": False, "error": "Dados inválidos."}, status=400)
+    filters = {f.index: f for f in FilterPosition.objects.filter(project=project)}
+    empty_idx = _empty_filter_index(project)
+    valid_leds = {ROUTINE_LED_ALL, *LED_BANDS}
+    steps = []
+    for i, s in enumerate(raw_steps, start=1):
+        s = s or {}
+        led = str(s.get("led", ""))
+        try:
+            filt = int(s.get("filter"))
+        except (TypeError, ValueError):
+            filt = None
+        if led not in valid_leds or filt not in filters:
+            return JsonResponse({"ok": False, "error": f"Etapa {i}: LED ou filtro inválido."}, status=400)
+        exposure_ms = None
+        if not _is_empty_filter(filters[filt]):
+            try:
+                exposure_ms = float(s.get("exposure_ms") or FLUOR_DEFAULT_EXPOSURE_MS)
+            except (TypeError, ValueError):
+                return JsonResponse({"ok": False, "error": f"Etapa {i}: exposição inválida."}, status=400)
+            if not 1 <= exposure_ms <= FLUOR_MAX_EXPOSURE_MS:
+                return JsonResponse({"ok": False,
+                    "error": f"Etapa {i}: exposição deve ficar entre 1 e {FLUOR_MAX_EXPOSURE_MS} ms."}, status=400)
+        steps.append(RoutineStep(project=project, order=i, led=led, filter_index=filt,
+                                 exposure_ms=exposure_ms))
+    if not steps or steps[0].led != ROUTINE_LED_ALL or steps[0].filter_index != empty_idx:
+        return JsonResponse({"ok": False,
+            "error": "A etapa 1 tem que ser Reflectância (todos) no filtro Vazio."}, status=400)
+    with transaction.atomic():
+        RoutineStep.objects.filter(project=project).delete()
+        RoutineStep.objects.bulk_create(steps)
+    return JsonResponse({"ok": True, "count": len(steps)})
 
 
 @login_required
@@ -1078,7 +1394,8 @@ def param_save(request):
         updates = {"intensity": intensity}
         if 'exposure_time_absolute' in b:
             try:
-                updates["exposure_time_absolute"] = max(1, min(5000, int(b.get('exposure_time_absolute') or 157)))
+                updates["exposure_time_absolute"] = max(1, min(_max_refl_exposure(project),
+                                                               int(b.get('exposure_time_absolute') or 157)))
             except (ValueError, TypeError):
                 pass
         bp = BandParameter.objects.filter(project=project, nm=nm).first()
@@ -1252,6 +1569,11 @@ def param_geo_frame(request):
         nm = GEO_CAL_LED_NM
 
     pi = get_pi()
+    _use_capture_mode(project)
+    try:
+        _goto_filter(pi, _empty_filter(project), home=True)   # QR fotografado sem filtro
+    except FilterMoveError as e:
+        return JsonResponse({"ok": False, "error": str(e)}, status=409)
     pin = LED_BANDS[nm]
     bp = _band_capture_params(project).get(nm)
     _cancel_led_off(nm)
@@ -1352,6 +1674,13 @@ def param_reflectance_capture(request):
             "error": "O stream anterior ainda está encerrando, tente de novo."}, status=503)
 
     pi = get_pi()
+    _use_capture_mode(project)
+    # o branco de referencia e da REFLECTANCIA: sempre sem filtro (Vazio),
+    # independente de onde a roda ficou (ex.: "Posicionar" num teste)
+    try:
+        _goto_filter(pi, _empty_filter(project), home=True)
+    except FilterMoveError as e:
+        return JsonResponse({"ok": False, "error": str(e)}, status=409)
     bparams = _band_capture_params(project)
     cam = _ensure_camera_settings(project)
     for nm in LED_BANDS:
@@ -1520,6 +1849,7 @@ def param_reflectance_zero(request):
             "error": "O stream anterior ainda está encerrando, tente de novo."}, status=503)
 
     pi = get_pi()
+    _use_capture_mode(project)   # escuro no MESMO formato/exposicao real da medida
     bparams = _band_capture_params(project)
     cam = _ensure_camera_settings(project)
     for nm in LED_BANDS:
@@ -1650,15 +1980,21 @@ def data_acquisition(request):
                         if _acquisition_has_calibrated(acq, nm) else "")
             # banda unica -> exibe com o colormap nipy_spectral (ver _spectral_url);
             # o arquivo em disco continua cru, so a URL de exibicao muda
-            acq_images.append({"nm": nm, "raw_url": _spectral_url(raw_url),
-                               "norm_url": _spectral_url(norm_url)})
+            # ?thumb=1 -> miniatura JPEG reduzida (ver band_image_colored)
+            acq_images.append({"nm": nm, "raw_url": _spectral_url(raw_url) + "?thumb=1",
+                               "norm_url": _spectral_url(norm_url) + "?thumb=1" if norm_url else ""})
         rgb_path = os.path.join(settings.MEDIA_ROOT, "acquisitions", acq.folder, "rgb.png")
         if os.path.exists(rgb_path):
             rgb_url = f"{settings.MEDIA_URL}acquisitions/{acq.folder}/rgb.png"
+    # etapas de fluorescencia da rotina -- so pra barra de progresso estimar
+    # o tempo (e mostrar o nome da etapa em andamento)
+    fluor_steps = [{"label": _fluor_label(e), "seconds": _fluor_step_seconds(e["exposure_ms"])}
+                   for e in _routine_fluor_plan(project)]
     return render(request, "pages/data_acquisition.html",
                   {"acq": acq, "bands": bands, "acq_images": acq_images, "project": project,
                    "led_stabilize_seconds": LED_STABILIZE_SECONDS, "rgb_url": rgb_url,
-                   "is_first_acquisition": is_first_acquisition})
+                   "is_first_acquisition": is_first_acquisition,
+                   "fluor_steps": fluor_steps, "acq_fluor": _acquisition_fluor_thumbs(acq)})
 
 
 # ── Colormap "nipy_spectral" (matplotlib) pra exibir bandas unicas ────────
@@ -1706,6 +2042,36 @@ def _encode_png_b64(frame, colorize=False):
     return f"data:image/png;base64,{base64.b64encode(buf.tobytes()).decode('ascii')}"
 
 
+# Miniaturas da galeria (Data Acquisition) -- SO EXIBICAO. As thumbs aparecem
+# com ~150-350px de largura na tela, entao mandar o PNG cheio (1280x800,
+# ~1MB cada, 16 por pagina) so saturava o Wi-Fi e a CPU do Pi, e o stream da
+# camera ficava esperando na fila do browser ate tudo terminar. JPEG reduzido
+# fica ~70KB e sai ~2.5x mais rapido no Pi. Nunca usado pra nada que va pra
+# disco ou pra conta (ROI, calibracao) -- esses continuam lendo os PNG crus.
+THUMB_MAX_WIDTH = 640
+THUMB_JPEG_QUALITY = 85
+
+
+def _encode_thumb_jpeg(frame, colorize=False, max_width=THUMB_MAX_WIDTH):
+    """Reduz (se maior que max_width) e codifica em JPEG. colorize=True aplica
+    o nipy_spectral antes. Devolve bytes ou None se o encode falhar."""
+    img = _apply_spectral_cmap(frame) if colorize else frame
+    if max_width and img.shape[1] > max_width:
+        scale = max_width / img.shape[1]
+        img = cv2.resize(img, (max_width, round(img.shape[0] * scale)),
+                         interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, THUMB_JPEG_QUALITY])
+    return buf.tobytes() if ok else None
+
+
+def _encode_thumb_b64(frame, colorize=False, max_width=THUMB_MAX_WIDTH):
+    """Igual _encode_thumb_jpeg, mas como data URI pra <img src>."""
+    data = _encode_thumb_jpeg(frame, colorize, max_width)
+    if data is None:
+        return None
+    return f"data:image/jpeg;base64,{base64.b64encode(data).decode('ascii')}"
+
+
 SPECTRAL_VIEW_PREFIX = "/spectral-view/"
 
 
@@ -1727,21 +2093,41 @@ def band_image_colored(request, subpath):
     _apply_spectral_cmap). Usado pelas imagens de banda unica (Data
     Acquisition, Annotate, preview de calibracao de reflectancia) -- NAO
     pelo composto RGB nem pela foto do QR da calibracao espacial, que
-    continuam servidas direto pelo MEDIA_URL normal (ver _spectral_url)."""
+    continuam servidas direto pelo MEDIA_URL normal (ver _spectral_url).
+
+    `?thumb=1` -> miniatura JPEG reduzida (ver _encode_thumb_jpeg), usada pela
+    galeria do Data Acquisition. Sem o parametro, PNG cheio como antes.
+    Responde 304 se o browser ja tiver a versao atual (Last-Modified = mtime
+    do arquivo), pra recarregar a pagina nao reprocessar tudo de novo."""
     media_root = os.path.normpath(settings.MEDIA_ROOT)
     full_path = os.path.normpath(os.path.join(media_root, subpath))
     if not (full_path == media_root or full_path.startswith(media_root + os.sep)):
         raise Http404()  # tentativa de sair de MEDIA_ROOT (ex.: ../../)
     if not os.path.exists(full_path):
         raise Http404()
+    mtime = os.path.getmtime(full_path)
+    last_modified = http_date(mtime)
+    if not was_modified_since(request.META.get("HTTP_IF_MODIFIED_SINCE"), int(mtime)):
+        resp = HttpResponseNotModified()
+        resp["Last-Modified"] = last_modified
+        return resp
     gray = cv2.imread(full_path, cv2.IMREAD_GRAYSCALE)
     if gray is None:
         raise Http404()
-    colored = _apply_spectral_cmap(gray)
-    ok, buf = cv2.imencode('.png', colored)
-    if not ok:
-        raise Http404()
-    return HttpResponse(buf.tobytes(), content_type='image/png')
+    if request.GET.get("thumb"):
+        data = _encode_thumb_jpeg(gray, colorize=True)
+        if data is None:
+            raise Http404()
+        resp = HttpResponse(data, content_type='image/jpeg')
+    else:
+        colored = _apply_spectral_cmap(gray)
+        ok, buf = cv2.imencode('.png', colored)
+        if not ok:
+            raise Http404()
+        resp = HttpResponse(buf.tobytes(), content_type='image/png')
+    resp["Last-Modified"] = last_modified
+    resp["Cache-Control"] = "private, no-cache"  # sempre revalida (304 barato) -- o arquivo pode ser regravado
+    return resp
 
 
 def _normalize_frame(frame, white_mean, dark_mean):
@@ -1909,8 +2295,12 @@ def data_acquisition_capture(request):
             "error": "O stream anterior ainda está encerrando, tente de novo."}, status=503)
 
     pi = get_pi()
+    _use_capture_mode(project)
     bparams = _band_capture_params(project)
     cam = _ensure_camera_settings(project)
+    fluor_plan = _routine_fluor_plan(project)
+    empty = _empty_filter(project)
+    filters = {f.index: f for f in FilterPosition.objects.filter(project=project)}
     for nm in LED_BANDS:
         _cancel_led_off(nm)
     for pin in LED_BANDS.values():
@@ -1918,7 +2308,15 @@ def data_acquisition_capture(request):
 
     means = {}
     frames = {}
+    fluor = {}
     try:
+        # 1a posicao da rotina: SEMPRE vai ao fim de curso e depois ao Vazio
+        try:
+            _goto_filter(pi, empty, home=True)
+        except FilterMoveError as e:
+            return JsonResponse({"ok": False, "error": str(e)}, status=409)
+
+        # Etapa 1 -- reflectancia, as 8 bandas (igual sempre foi)
         for nm, pin in LED_BANDS.items():
             bp = bparams.get(nm)
             _led_set(pi, pin, bp.intensity if bp else BAND_DEFAULT_INTENSITY)
@@ -1937,10 +2335,35 @@ def data_acquisition_capture(request):
                     "error": f"Sem imagem da câmera (banda {nm}nm)."}, status=409)
             means[nm] = round(float(frame.mean()), 2)
             frames[nm] = frame
+
+        # Etapas de fluorescencia, agrupadas por filtro e na ordem da roda
+        # (posicao mais perto do fim de curso primeiro): a roda anda A -> B
+        # direto, uma vez por filtro, sem voltar ao fim de curso.
+        groups = {}
+        for entry in fluor_plan:
+            groups.setdefault(entry["filter_index"], []).append(entry)
+        for idx in sorted(groups, key=lambda i: abs(filters[i].steps)):
+            try:
+                _goto_filter(pi, filters[idx], home=False)
+            except FilterMoveError as e:
+                return JsonResponse({"ok": False, "error": str(e)}, status=409)
+            for entry in groups[idx]:
+                result = _capture_fluorescence(pi, entry)
+                if result is None:
+                    return JsonResponse({"ok": False,
+                        "error": f"Sem imagem da câmera (fluorescência {_fluor_label(entry)})."}, status=409)
+                fluor[entry["key"]] = result
     finally:
         for pin in LED_BANDS.values():
             _led_set(pi, pin, 0)
         camera.release()
+        # deixa a roda no Vazio (preview normal); se o motor falhar aqui nao
+        # derruba a captura ja feita
+        try:
+            if fluor_plan:
+                _goto_filter(pi, empty, home=False)
+        except Exception as e:   # noqa: BLE001 -- best effort
+            print(f"Nao consegui voltar a roda pro Vazio: {e}")
 
     refl = ReflectanceCalibration.objects.filter(project=project).first()
     refl0 = ReflectanceZeroCalibration.objects.filter(project=project).first()
@@ -1952,29 +2375,173 @@ def data_acquisition_capture(request):
         _acquisition_capture.clear()
         _acquisition_capture['session'] = session
         _acquisition_capture['frames'] = frames
+        _acquisition_capture['fluor'] = fluor
+
+    fluor_images = []
+    for k, v in fluor.items():
+        # escala fixa do canal no projeto; canal novo (ainda sem escala): a
+        # que ele vai ganhar ao salvar (automatica, ja contando esta captura)
+        scale = _fluor_scale_of(project, k) or _fluor_auto_scale(project, k, v["signal"])
+        fluor_images.append({"key": k, "label": _fluor_label(v["meta"]),
+                             "image": _encode_thumb_b64(_fluor_display(v["signal"], scale), colorize=True),
+                             "scale": scale, "scale_txt": _fmt_counts(scale),
+                             "mean_signal": round(float(v["signal"].mean()), 2),
+                             "p99_signal": round(float(np.percentile(v["signal"], 99)), 2),
+                             "over_pct": round(float((v["signal"] > scale).mean() * 100), 2) if scale else 0})
 
     images = {}
     for nm, frame in frames.items():
         # so preview (o save de verdade le de _acquisition_capture['frames'],
         # os frames crus guardados acima) -- colorido pra facilitar visualizar
-        raw_data = _encode_png_b64(frame, colorize=True)
+        # (miniatura JPEG -- ver _encode_thumb_jpeg; 16 PNGs cheios em base64
+        # davam ~20MB de JSON e seguravam a volta do stream)
+        raw_data = _encode_thumb_b64(frame, colorize=True)
         norm_data = None
         if has_calibration:
             norm = _normalize_band(frame, nm, refl, refl0, pixcal)
             if norm is not None:
-                norm_data = _encode_png_b64(norm, colorize=True)
+                norm_data = _encode_thumb_b64(norm, colorize=True)
         images[nm] = {"raw": raw_data, "norm": norm_data}
 
     rgb_data = None
     rgb = _rgb_composite(frames, refl, refl0, pixcal)
     if rgb is not None:
-        ok_enc, buf = cv2.imencode('.png', rgb)
-        if ok_enc:
-            rgb_data = f"data:image/png;base64,{base64.b64encode(buf.tobytes()).decode('ascii')}"
+        # RGB aparece maior na tela -- resolucao cheia, mas JPEG (so preview;
+        # o rgb.png salvo no disco e gerado no save, nao daqui)
+        rgb_data = _encode_thumb_b64(rgb, max_width=None)
 
     return JsonResponse({"ok": True, "session": session, "means": means,
                          "has_calibration": has_calibration,
-                         "images": images, "rgb": rgb_data})
+                         "images": images, "rgb": rgb_data, "fluor": fluor_images})
+
+
+def _capture_fluorescence(pi, entry):
+    """Uma etapa de fluorescencia (a roda ja no filtro certo): escuro e aceso
+    com a MESMA exposicao, LED em brilho maximo, camera em YUYV com quadros
+    de ate 40 ms e media de varios (ver ArducamCamera.capture_fluor_mean).
+
+    Valor salvo ("signal") = (aceso - escuro) / tempo de UM quadro em
+    segundos = contagens por segundo acima do escuro. Independe do tempo
+    escolhido (dobrar a exposicao dobra (aceso - escuro), e a divisao desfaz
+    isso), entao amostras com exposicoes diferentes continuam comparaveis.
+    NAO divide pelo branco: o alvo branco nao fluoresce.
+    Retorna {"meta", "signal" (float32), "lit" (uint8, media acesa crua)}
+    ou None se a camera falhar."""
+    pin = LED_BANDS[entry["led"]]
+    frame_units, n = ArducamCamera.fluor_plan(round(entry["exposure_ms"] * 10))
+    try:
+        dark, lit = camera.capture_fluor_mean(frame_units, n,
+                                              before_lit=lambda: _led_set(pi, pin, CAPTURE_DC))
+    finally:
+        _led_set(pi, pin, 0)
+    if dark is None or lit is None:
+        return None
+    frame_s = frame_units / 10000.0
+    signal = np.clip(lit - dark, 0, None) / frame_s
+    meta = {k: entry[k] for k in ("key", "led", "filter_index", "filter_name", "cutoff_nm", "exposure_ms")}
+    meta.update({"frame_ms": frame_units / 10, "frames": n,
+                 "dark_mean": round(float(dark.mean()), 2),
+                 "saturated_pct": round(float((lit >= 254).mean() * 100), 3)})
+    return {"meta": meta, "signal": signal.astype(np.float32),
+            "lit": np.clip(lit, 0, 255).astype(np.uint8)}
+
+
+def _fluor_display(signal, scale=None):
+    """So EXIBICAO: converte o sinal de fluorescencia (contagens/s, float) pra
+    0-255 de forma LINEAR, com `scale` contagens/s = 255 (topo da cor). Com a
+    escala fixa do canal no projeto (Project.fluor_scale), a mesma cor quer
+    dizer a mesma intensidade em todas as imagens desse canal. Sem escala
+    (None): usa o percentil 99,9 da propria imagem -- so pra uma previa."""
+    hi = float(scale) if scale else float(np.percentile(signal, 99.9))
+    if hi <= 0:
+        return np.zeros(signal.shape, np.uint8)
+    return np.clip(signal / hi * 255.0, 0, 255).astype(np.uint8)
+
+
+# Escala automatica = maior percentil 99,9 entre as imagens do canal, com
+# folga, arredondada pra um numero "redondo" (fica legivel na legenda).
+FLUOR_SCALE_HEADROOM = 1.2
+FLUOR_SCALE_STEPS = (1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10)
+
+
+def _nice_ceil(x):
+    if not x or x <= 0:
+        return None
+    e = 10 ** np.floor(np.log10(x))
+    for m in FLUOR_SCALE_STEPS:
+        if m * e >= x:
+            return float(round(m * e, 6))
+    return float(10 * e)
+
+
+def _fluor_npy_path(acq, key):
+    return os.path.join(settings.MEDIA_ROOT, "acquisitions", acq.folder, FLUOR_DIR, f"{key}.npy")
+
+
+def _project_fluor_acqs(project, key):
+    """Aquisicoes salvas do projeto que tem o canal `key` (com o .npy em disco)."""
+    out = []
+    for acq in DataAcquisition.objects.filter(project=project).exclude(folder=""):
+        if any(m.get("key") == key for m in (acq.fluorescence or [])) and os.path.exists(_fluor_npy_path(acq, key)):
+            out.append(acq)
+    return out
+
+
+def _fluor_auto_scale(project, key, extra_signal=None):
+    """Escala automatica do canal: maior p99,9 entre as aquisicoes salvas
+    (e `extra_signal`, a captura ainda nao salva) x folga, arredondada."""
+    peaks = [float(np.percentile(np.load(_fluor_npy_path(a, key)), 99.9))
+             for a in _project_fluor_acqs(project, key)]
+    if extra_signal is not None:
+        peaks.append(float(np.percentile(extra_signal, 99.9)))
+    return _nice_ceil(max(peaks) * FLUOR_SCALE_HEADROOM) if peaks else None
+
+
+def _fluor_scale_of(project, key):
+    v = (project.fluor_scale or {}).get(key) if project else None
+    return float(v) if v else None
+
+
+def _rerender_fluor_pngs(project, keys):
+    """Regrava o PNG de exibicao (fluorescence/<key>.png) de todas as
+    aquisicoes do projeto nesses canais, com a escala atual."""
+    for key in keys:
+        scale = _fluor_scale_of(project, key)
+        for acq in _project_fluor_acqs(project, key):
+            sig = np.load(_fluor_npy_path(acq, key))
+            cv2.imwrite(os.path.join(settings.MEDIA_ROOT, "acquisitions", acq.folder, FLUOR_DIR, f"{key}.png"),
+                        _fluor_display(sig, scale))
+
+
+def _ensure_fluor_scales(project):
+    """Canais que ja tem aquisicao salva mas ainda nao tem escala (dados de
+    antes da escala fixa existir): define a automatica e regrava os PNGs."""
+    if not project:
+        return
+    keys = []
+    for acq in DataAcquisition.objects.filter(project=project).exclude(folder=""):
+        for m in (acq.fluorescence or []):
+            if m.get("key") and m["key"] not in keys:
+                keys.append(m["key"])
+    missing = [k for k in keys if not _fluor_scale_of(project, k)]
+    if not missing:
+        return
+    scales = dict(project.fluor_scale or {})
+    for k in missing:
+        auto = _fluor_auto_scale(project, k)
+        if auto:
+            scales[k] = auto
+    project.fluor_scale = scales
+    project.save(update_fields=["fluor_scale"])
+    _rerender_fluor_pngs(project, missing)
+
+
+def _fmt_counts(v):
+    """2000.0 -> "2.000" (pt-BR, sem casas se for inteiro)."""
+    if v is None:
+        return "—"
+    txt = f"{v:,.0f}" if float(v).is_integer() or v >= 100 else f"{v:,.1f}"
+    return txt.replace(",", "X").replace(".", ",").replace("X", ".")
 
 
 @login_required
@@ -1995,6 +2562,7 @@ def data_acquisition_save(request):
     with _acquisition_lock:
         session = _acquisition_capture.get('session')
         frames = _acquisition_capture.get('frames')
+        fluor = _acquisition_capture.get('fluor') or {}
 
     if not frames or data.get('session') != session:
         return JsonResponse({"ok": False,
@@ -2021,7 +2589,29 @@ def data_acquisition_save(request):
     if rgb is not None:
         cv2.imwrite(os.path.join(out_dir, "rgb.png"), rgb)
 
-    acq = DataAcquisition.objects.create(name=name, folder=folder, project=project)
+    # Fluorescencia: valor de verdade no .npy (contagens/s, float32); o .png
+    # e so pra exibir; raw/<key>.png e a media acesa crua (conferencia)
+    fluor_meta = []
+    if fluor:
+        os.makedirs(os.path.join(out_dir, FLUOR_DIR), exist_ok=True)
+        scales = dict(project.fluor_scale or {})
+        new_keys = [k for k in fluor if not scales.get(k)]
+        for k in new_keys:   # 1a aquisicao do canal: escala automatica, fica fixa dai pra frente
+            auto = _fluor_auto_scale(project, k, fluor[k]["signal"])
+            if auto:
+                scales[k] = auto
+        if new_keys:
+            project.fluor_scale = scales
+            project.save(update_fields=["fluor_scale"])
+        for key, v in fluor.items():
+            np.save(os.path.join(out_dir, FLUOR_DIR, f"{key}.npy"), v["signal"])
+            cv2.imwrite(os.path.join(out_dir, FLUOR_DIR, f"{key}.png"),
+                        _fluor_display(v["signal"], scales.get(key)))
+            cv2.imwrite(os.path.join(out_dir, "raw", f"{key}.png"), v["lit"])
+            fluor_meta.append(v["meta"])
+
+    acq = DataAcquisition.objects.create(name=name, folder=folder, project=project,
+                                         fluorescence=fluor_meta)
 
     with _acquisition_lock:
         _acquisition_capture.clear()
@@ -2135,6 +2725,25 @@ ANNOTATION_BAND = REFL_BASE_BAND  # banda usada como base pra anotar/segmentar
 # sendo lidas pelo nome antigo; tudo que e GRAVADO vai pra CALIBRATED_DIR.
 CALIBRATED_DIR = "calibrated"
 LEGACY_CALIBRATED_DIR = "normalized"
+FLUOR_DIR = "fluorescence"   # canais de fluorescencia (ver DataAcquisition.fluorescence)
+
+
+def _acquisition_fluor_thumbs(acq):
+    """Canais de fluorescencia salvos numa aquisicao, prontos pra tela:
+    [{"key", "label", "url" (PNG de exibicao, colorido), "thumb_url", "scale"}].
+    Garante antes a escala fixa dos canais (aquisicoes antigas)."""
+    if acq and acq.folder and acq.fluorescence and acq.project:
+        _ensure_fluor_scales(acq.project)
+    out = []
+    for meta in (acq.fluorescence or []) if acq and acq.folder else []:
+        path = os.path.join(settings.MEDIA_ROOT, "acquisitions", acq.folder, FLUOR_DIR, f"{meta['key']}.png")
+        if not os.path.exists(path):
+            continue
+        url = _spectral_url(f"{settings.MEDIA_URL}acquisitions/{acq.folder}/{FLUOR_DIR}/{meta['key']}.png")
+        scale = _fluor_scale_of(acq.project, meta["key"])
+        out.append({"key": meta["key"], "label": _fluor_label(meta), "url": url, "thumb_url": url + "?thumb=1",
+                    "exposure_ms": meta.get("exposure_ms"), "scale": scale, "scale_txt": _fmt_counts(scale)})
+    return out
 
 
 def _acquisition_calibrated_subdir(acq):
@@ -2216,6 +2825,85 @@ def _roi_mean(gray, contour, nan_aware=False):
     mask = np.zeros((h, w), dtype=np.uint8)
     cv2.fillPoly(mask, [np.array(pts, dtype=np.int32)], 255)
     return reduce(gray[mask > 0])
+
+
+def _roi_mask(shape_hw, contour):
+    """Mascara booleana (h, w) do ROI -- mesma geometria de _roi_mean (box,
+    janela de ROI_POINT_RADIUS_PX em volta do ponto, ou poligono/elipse).
+    None se o ROI nao formar regiao."""
+    h, w = shape_hw
+    mask = np.zeros((h, w), dtype=np.uint8)
+    kind = contour.get("shape")
+    if kind == "box":
+        x0, x1 = sorted((contour["x1"], contour["x2"]))
+        y0, y1 = sorted((contour["y1"], contour["y2"]))
+        mask[max(0, int(y0)):min(h, int(y1)), max(0, int(x0)):min(w, int(x1))] = 1
+    elif kind == "point":
+        r = ROI_POINT_RADIUS_PX
+        cx, cy = int(contour["x"]), int(contour["y"])
+        mask[max(0, cy - r):min(h, cy + r), max(0, cx - r):min(w, cx + r)] = 1
+    else:
+        pts = contour.get("points") or []
+        if len(pts) < 3:
+            return None
+        cv2.fillPoly(mask, [np.array(pts, dtype=np.int32)], 1)
+    return mask.astype(bool) if mask.any() else None
+
+
+# Fundo da fluorescencia: anel em volta do ROI, a FLUOR_BG_GAP_PX da borda
+# (pra nao pegar a borda da propria semente) e FLUOR_BG_WIDTH_PX de largura,
+# sem os pixels de outros ROIs. Mediana (robusta a um reflexo ou pedaco de
+# semente vizinha). Desconta o que a placa/fita fluoresce sozinha.
+FLUOR_BG_GAP_PX = 6
+FLUOR_BG_WIDTH_PX = 15
+
+
+def _fluor_roi_values(signal, mask, exclude=None):
+    """{"signal", "background", "net"} (contagens/s) de um ROI num canal de
+    fluorescencia. background/net = None se nao sobrar anel de fundo."""
+    if mask is None or not mask.any():
+        return None
+    sig = float(signal[mask].mean())
+    m8 = mask.astype(np.uint8)
+    k_gap = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * FLUOR_BG_GAP_PX + 1,) * 2)
+    k_out = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                      (2 * (FLUOR_BG_GAP_PX + FLUOR_BG_WIDTH_PX) + 1,) * 2)
+    ring = cv2.dilate(m8, k_out).astype(bool) & ~cv2.dilate(m8, k_gap).astype(bool)
+    if exclude is not None:
+        ring &= ~exclude
+    bg = float(np.median(signal[ring])) if ring.any() else None
+    return {"signal": round(sig, 2),
+            "background": round(bg, 2) if bg is not None else None,
+            "net": round(sig - bg, 2) if bg is not None else None}
+
+
+_fluor_cache = {}           # {(acq_id, folder): {key: ndarray float32}}
+_fluor_cache_lock = threading.Lock()
+
+
+def _acq_fluor_signals(acq):
+    """{key: sinal de fluorescencia (float32, contagens/s)} da aquisicao, lido
+    dos .npy (com cache das 2 ultimas -- a curva do Annotate pede a cada clique)."""
+    if not acq or not acq.folder or not acq.fluorescence:
+        return {}
+    ck = (acq.id, acq.folder)
+    with _fluor_cache_lock:
+        if ck in _fluor_cache:
+            return _fluor_cache[ck]
+    out = {}
+    for meta in acq.fluorescence:
+        path = os.path.join(settings.MEDIA_ROOT, "acquisitions", acq.folder, FLUOR_DIR, f"{meta['key']}.npy")
+        if os.path.exists(path):
+            out[meta["key"]] = np.load(path)
+    with _fluor_cache_lock:
+        while len(_fluor_cache) >= RAW_FRAMES_CACHE_SIZE:
+            _fluor_cache.pop(next(iter(_fluor_cache)))
+        _fluor_cache[ck] = out
+    return out
+
+
+def _fluor_labels(acq):
+    return {m["key"]: _fluor_label(m) for m in (acq.fluorescence or [])}
 
 
 def _roi_area_px(contour):
@@ -2357,10 +3045,27 @@ def roi_measurement_compute(request, acq_id):
         rois.append((ROIMeasurement.SelectionMethod.POINT, lbl,
                     {"shape": "point", "x": pt[0], "y": pt[1]}))
 
+    # Fluorescencia: mascara de cada ROI + uniao de todos (o anel de fundo de
+    # um ROI nao pode cair dentro de outro ROI, ex.: a semente vizinha)
+    fluor_signals = _acq_fluor_signals(acq)
+    roi_masks, all_rois = [], None
+    if fluor_signals:
+        hw = next(iter(fluor_signals.values())).shape[:2]
+        roi_masks = [_roi_mask(hw, c) for _m, _l, c in rois]
+        all_rois = np.zeros(hw, dtype=bool)
+        for m in roi_masks:
+            if m is not None:
+                all_rois |= m
+
     counters = {}
     rows = []
-    for method, lbl, contour in rois:
+    for i_roi, (method, lbl, contour) in enumerate(rois):
         counters[method] = counters.get(method, 0) + 1
+        fluorescence = {}
+        for key, sig in fluor_signals.items():
+            vals = _fluor_roi_values(sig, roi_masks[i_roi], all_rois)
+            if vals:
+                fluorescence[key] = vals
         means = {}
         for nm, gray in frames.items():
             v = _roi_mean(gray, contour)
@@ -2387,6 +3092,7 @@ def roi_measurement_compute(request, acq_id):
         rows.append(ROIMeasurement(
             project=project, acquisition=acq, method=method, index=counters[method],
             label=lbl or "", contour=contour, means=means, reflectance=reflectance,
+            fluorescence=fluorescence,
             area_px=round(area_px, 2) if area_px is not None else None,
             bbox_width_px=round(bbox_w_px, 2) if bbox_w_px is not None else None,
             bbox_height_px=round(bbox_h_px, 2) if bbox_h_px is not None else None,
@@ -2460,7 +3166,38 @@ def roi_spectrum(request, acq_id):
             pct = _roi_reflectance(gray, refl_maps.get(nm), contour)
         bands.append({"nm": int(nm), "color": LED_COLORS[nm],
                       "raw": round(raw, 2) if raw is not None else None, "reflectance": pct})
-    return JsonResponse({"ok": True, "calibrated": calibrated, "bands": bands})
+    # fluorescencia da mesma forma (fundo = anel em volta, sem as outras
+    # formas ja salvas no Annotate)
+    fluor = []
+    signals = _acq_fluor_signals(acq)
+    if signals:
+        hw = next(iter(signals.values())).shape[:2]
+        mask = _roi_mask(hw, contour)
+        exclude = _annotation_union_mask(getattr(acq, "annotation", None), hw)
+        if exclude is not None and mask is not None:
+            exclude &= ~mask
+        labels = _fluor_labels(acq)
+        for key, sig in signals.items():
+            vals = _fluor_roi_values(sig, mask, exclude)
+            if vals:
+                fluor.append({"key": key, "label": labels.get(key, key), **vals})
+    return JsonResponse({"ok": True, "calibrated": calibrated, "bands": bands, "fluor": fluor})
+
+
+def _annotation_union_mask(ann, hw):
+    """Uniao das mascaras de todas as formas salvas numa Annotation (ou None)."""
+    if not ann:
+        return None
+    shapes = ([{"shape": "box", "x1": b[0], "y1": b[1], "x2": b[2], "y2": b[3]} for b in ann.boxes or []]
+              + [{"shape": "ellipse", "points": p} for p in ann.ellipses or []]
+              + [{"shape": "polygon", "points": p} for p in ann.polygons or []]
+              + [{"shape": "point", "x": p[0], "y": p[1]} for p in ann.points or []])
+    out = np.zeros(hw, dtype=bool)
+    for s in shapes:
+        m = _roi_mask(hw, s)
+        if m is not None:
+            out |= m
+    return out
 
 
 def _acquisition_ref_image_url(acq):
@@ -2510,7 +3247,8 @@ def _acq_image_dims(acq):
 def project_create(request):
     """Cria um projeto. Se `source_id` vier no corpo, clona a parametrizacao
     (filtros + intensidade/exposicao dos LEDs + Controles da Camera) desse
-    outro projeto; senao, comeca zerado. Clonar a camera importa desde que
+    outro projeto; senao, clona do projeto de referencia do sistema (ver
+    _reference_project). Clonar a camera importa desde que
     projetos travados (ver _project_locked) viraram o caminho normal pra
     mudar qualquer parametro -- sem isso, cada projeto novo forcaria
     reconfigurar brilho/ganho/etc do zero so pra mudar uma banda. Calibracoes
@@ -2526,23 +3264,52 @@ def project_create(request):
         return JsonResponse({"ok": False, "error": "Já existe um projeto com esse nome"}, status=400)
 
     source = _visible_projects(request).filter(id=data.get('source_id')).first() if data.get('source_id') else None
+    if source is None:
+        # sem projeto escolhido -> parte do projeto de referencia do sistema
+        # (o "Projeto inicial" do Admin), valha pra qualquer usuario
+        source = _reference_project()
 
     project = Project.objects.create(owner=request.user, name=name)
-    if source:
-        for f in FilterPosition.objects.filter(project=source):
-            FilterPosition.objects.create(project=project, index=f.index, name=f.name, steps=f.steps)
-        for b in BandParameter.objects.filter(project=source):
-            BandParameter.objects.create(project=project, nm=b.nm, order=b.order, intensity=b.intensity,
-                                         exposure_time_absolute=b.exposure_time_absolute)
-        source_cam = CameraSettings.objects.filter(project=source).first()
-        if source_cam:
-            cam_fields = CAMERA_INT_FIELDS + CAMERA_BOOL_FIELDS
-            CameraSettings.objects.create(project=project,
-                **{f: getattr(source_cam, f) for f in cam_fields})
-    _ensure_param_rows(project)  # completa o que nao veio do clone (ou zera tudo, se nao clonou)
+    _clone_param_rows(source, project)
+    _ensure_param_rows(project)  # completa o que nao veio do clone
 
     request.session['active_project_id'] = project.id
     return JsonResponse({"ok": True, "id": project.id, "name": project.name})
+
+
+def _reference_project():
+    """Projeto de referencia do SISTEMA: o projeto padrao (is_default) do
+    superusuario Admin -- o "Projeto inicial". E dele que todo projeto novo,
+    de qualquer usuario, herda filtros/LEDs/camera quando nao se escolhe
+    outro projeto pra clonar (project_create, e o "Projeto Inicial" que cada
+    usuario novo ganha em signals.py). None se nao existir (banco zerado) --
+    ai vale so o FILTER_DEFAULTS do codigo, via _ensure_param_rows."""
+    from .signals import DEFAULT_SUPERUSER
+    return (Project.objects.filter(owner__username=DEFAULT_SUPERUSER, is_default=True).first()
+            or Project.objects.filter(owner__is_superuser=True, is_default=True).order_by('id').first())
+
+
+def _clone_param_rows(source, project):
+    """Copia a parametrizacao (filtros + intensidade/exposicao dos LEDs +
+    Controles da Camera) de `source` pra `project`, que deve estar recem
+    criado (sem essas linhas ainda). Calibracoes nunca sao copiadas.
+    source=None nao faz nada."""
+    if source is None or source.id == project.id:
+        return
+    for f in FilterPosition.objects.filter(project=source):
+        FilterPosition.objects.create(project=project, index=f.index, name=f.name, steps=f.steps)
+    for b in BandParameter.objects.filter(project=source):
+        BandParameter.objects.create(project=project, nm=b.nm, order=b.order, intensity=b.intensity,
+                                     exposure_time_absolute=b.exposure_time_absolute)
+    source_cam = CameraSettings.objects.filter(project=source).first()
+    if source_cam:
+        cam_fields = CAMERA_INT_FIELDS + CAMERA_BOOL_FIELDS
+        CameraSettings.objects.create(project=project,
+            **{f: getattr(source_cam, f) for f in cam_fields})
+    RoutineStep.objects.bulk_create(
+        [RoutineStep(project=project, order=s.order, led=s.led, filter_index=s.filter_index,
+                     exposure_ms=s.exposure_ms)
+         for s in RoutineStep.objects.filter(project=source)])
 
 
 @login_required
@@ -2731,6 +3498,91 @@ def _agg_stats(values):
     return {"n": n, "mean": mean, "std": std}
 
 
+# ── Previsao do classificador espectral nos ROIs medidos ─────────────────────
+_cls_cache = {}   # {path: (mtime, pipeline)}
+
+
+def _cls_predictor(project):
+    """(pipeline, features) do classificador treinado na pagina Machine
+    Learning (scikit-learn, ver ml_classifier_train), ou None se o projeto nao
+    tem um. Modelo YOLO de classificacao (upload .pt) nao entra aqui."""
+    info = (project.model_cls_info or {}) if project else {}
+    if not project or not project.model_cls or info.get("algorithm") not in ML_ALGORITHMS:
+        return None
+    try:
+        path = project.model_cls.path
+        mtime = os.path.getmtime(path)
+    except (OSError, ValueError):
+        return None
+    cached = _cls_cache.get(path)
+    if not cached or cached[0] != mtime:
+        import joblib
+        cached = (mtime, joblib.load(path))
+        _cls_cache[path] = cached
+    return cached[1], list(info.get("bands") or [])
+
+
+def _roi_feature_vector(r, features):
+    """Mesmas features do treino (_roi_classifier_dataset): reflectancia por
+    banda ("365".."850") e fluorescencia liquida ("F:<canal>"). None se o
+    ROI nao tem alguma delas."""
+    vals = []
+    for f in features:
+        v = (((r.fluorescence or {}).get(f[2:]) or {}).get("net") if f.startswith("F:")
+             else (r.reflectance or {}).get(f))
+        if v is None:
+            return None
+        vals.append(float(v))
+    return vals
+
+
+def _predict_rois(project, rois):
+    """{roi.id: (classe prevista, confianca 0-1 ou None)} -- so ROIs com
+    todas as features. Vazio se o projeto nao tem classificador treinado."""
+    pred = _cls_predictor(project)
+    if not pred:
+        return {}
+    pipe, features = pred
+    ids, X = [], []
+    for r in rois:
+        vec = _roi_feature_vector(r, features)
+        if vec is not None:
+            ids.append(r.id)
+            X.append(vec)
+    if not X:
+        return {}
+    X = np.array(X, dtype=float)
+    labels = pipe.predict(X)
+    try:
+        conf = list(pipe.predict_proba(X).max(axis=1))
+    except (AttributeError, NotImplementedError):   # ex.: SVM sem probability=True
+        conf = [None] * len(ids)
+    return {i: (str(l), (float(c) if c is not None else None)) for i, l, c in zip(ids, labels, conf)}
+
+
+def _cls_summary(project):
+    info = project.model_cls_info or {}
+    return {"algorithm": ML_ALGORITHMS.get(info.get("algorithm"), {}).get("label", info.get("algorithm")),
+            "cv_accuracy": info.get("cv_accuracy_mean"), "n_samples": info.get("n_samples"),
+            "features": len(info.get("bands") or []),
+            "trained_at": (info.get("trained_at") or "")[:16].replace("T", " ")}
+
+
+def _pred_agreement(rows):
+    """Por condicao: quantos ROIs (com previsao) o modelo classificou igual a
+    condicao da bandeja -- [{condition, n, hits, pct}]."""
+    out = {}
+    for r in rows:
+        if r.get("pred") is None or r["condition"] == NO_CONDITION_LABEL:
+            continue
+        d = out.setdefault(r["condition"], {"condition": r["condition"], "n": 0, "hits": 0})
+        d["n"] += 1
+        d["hits"] += int(r["pred"] == r["condition"])
+    for d in out.values():
+        d["pct"] = round(100 * d["hits"] / d["n"], 1)
+    return sorted(out.values(), key=lambda d: d["condition"])
+
+
 @login_required
 @require_project
 def roi_measurements_view(request):
@@ -2753,6 +3605,17 @@ def roi_measurements_view(request):
     rois = list(ROIMeasurement.objects.filter(project=project)
                 .select_related('acquisition', 'acquisition__annotation')
                 .order_by('acquisition__name', 'method', 'index'))
+    # canais de fluorescencia presentes nos ROIs do projeto (ordem da 1a vez
+    # que aparecem) -- colunas extras na tabela, valor = liquido (sinal - fundo)
+    fluor_keys, fluor_label_of = [], {}
+    for r in rois:
+        labels = _fluor_labels(r.acquisition)
+        for k in (r.fluorescence or {}):
+            if k not in fluor_label_of:
+                fluor_keys.append(k)
+                fluor_label_of[k] = labels.get(k, k)
+    fluor_by_condition = {}  # {condicao: {canal: [liquido]}}
+    predictions = _predict_rois(project, rois)
     rows = []
     conditions_seen = set()
     raw_by_condition = {}    # {condicao: {banda: [valores brutos]}}
@@ -2774,7 +3637,13 @@ def roi_measurements_view(request):
             "bbox_h": _fmt_len(r.bbox_height_px, r.bbox_height_mm),
             "is_reflectance": has_refl,
             "values": [(r.reflectance.get(nm) if has_refl else r.means.get(nm)) for nm in band_list],
+            "fluor_values": [(r.fluorescence or {}).get(k, {}).get("net") for k in fluor_keys],
+            "pred": predictions.get(r.id, (None, None))[0],
+            "pred_conf": predictions.get(r.id, (None, None))[1],
         })
+        for k, v in (r.fluorescence or {}).items():
+            if v.get("net") is not None:
+                fluor_by_condition.setdefault(condition, {}).setdefault(k, []).append(v["net"])
 
         for nm, v in r.means.items():
             raw_by_condition.setdefault(condition, {}).setdefault(nm, []).append(v)
@@ -2795,11 +3664,17 @@ def roi_measurements_view(request):
     stats_raw = _stats_table(raw_by_condition)
     stats_refl = _stats_table(refl_by_condition)
     has_any_refl = any(r.reflectance for r in rois)
+    stats_fluor = [{"condition": cond,
+                    "values": [_agg_stats(fluor_by_condition.get(cond, {}).get(k, [])) for k in fluor_keys]}
+                   for cond in conditions] if fluor_keys else []
 
     return render(request, "pages/roi_measurements.html", {
         "project": project, "bands": band_list, "rows": rows, "total": len(rois),
         "methods": methods, "conditions": conditions,
         "stats_raw": stats_raw, "stats_refl": stats_refl, "has_any_refl": has_any_refl,
+        "fluor_cols": [fluor_label_of[k] for k in fluor_keys], "stats_fluor": stats_fluor,
+        "cls_info": _cls_summary(project) if predictions else None,
+        "pred_agreement": _pred_agreement(rows),
     })
 
 
@@ -2891,17 +3766,49 @@ def export_roi_measurements(request):
             .select_related('acquisition').order_by('acquisition__name', 'method', 'index'))
 
     band_list = list(LED_BANDS.keys())
+    rois = list(rois)
+    # canais de fluorescencia: 3 colunas cada (liquido, sinal, fundo), em
+    # contagens/s -- repetidas nas linhas bruto/reflectancia do mesmo ROI
+    fluor_keys = []
+    for r in rois:
+        for k in (r.fluorescence or {}):
+            if k not in fluor_keys:
+                fluor_keys.append(k)
+    fluor_header = [f"F {k} {part} (contagens/s)" for k in fluor_keys
+                    for part in ("líquido", "sinal", "fundo")]
+
+    def fluor_cells(r):
+        out = []
+        for k in fluor_keys:
+            v = (r.fluorescence or {}).get(k) or {}
+            out += [v.get("net", ""), v.get("signal", ""), v.get("background", "")]
+        return [("" if x is None else x) for x in out]
+
+    # previsao do classificador espectral (se o projeto tiver um treinado)
+    predictions = {}
+    for proj in Project.objects.filter(id__in={r.acquisition.project_id for r in rois}):
+        predictions.update(_predict_rois(proj, [r for r in rois if r.acquisition.project_id == proj.id]))
+    pred_header = ["Previsão (modelo)", "Confiança (%)"] if predictions else []
+
+    def pred_cells(r):
+        if not predictions:
+            return []
+        lbl, conf = predictions.get(r.id, (None, None))
+        return [lbl or "", "" if conf is None else round(conf * 100, 1)]
+
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["Imagem", "Método", "ROI", "Label", "Área", "Largura (bbox)", "Altura (bbox)", "Tipo"]
-                    + [f"{nm}nm" for nm in band_list])
+                    + [f"{nm}nm" for nm in band_list] + fluor_header + pred_header)
     for r in rois:
         base = [r.acquisition.name or f"acq_{r.acquisition_id}", r.get_method_display(), r.index, r.label,
                 _fmt_area(r.area_px, r.area_mm2), _fmt_len(r.bbox_width_px, r.bbox_width_mm),
                 _fmt_len(r.bbox_height_px, r.bbox_height_mm)]
-        writer.writerow(base + ["bruto_0-255"] + [r.means.get(nm, "") for nm in band_list])
+        writer.writerow(base + ["bruto_0-255"] + [r.means.get(nm, "") for nm in band_list] + fluor_cells(r)
+                        + pred_cells(r))
         if r.reflectance:
-            writer.writerow(base + ["reflectância_%"] + [r.reflectance.get(nm, "") for nm in band_list])
+            writer.writerow(base + ["reflectância_%"] + [r.reflectance.get(nm, "") for nm in band_list]
+                            + fluor_cells(r) + pred_cells(r))
     text = buf.getvalue()
 
     def work(report):
@@ -2973,13 +3880,18 @@ def annotate_view(request, acq_id):
     for nm in (LED_BANDS if acq.folder else []):
         calibrated = _acquisition_has_calibrated(acq, nm)
         sub = _acquisition_calibrated_subdir(acq) if calibrated else "raw"
+        url = _spectral_url(f"{settings.MEDIA_URL}acquisitions/{acq.folder}/{sub}/{nm}nm.png")
+        # url = imagem cheia (vira o fundo do canvas ao clicar na miniatura);
+        # thumb_url = miniatura JPEG reduzida so pro painel (ver band_image_colored)
         band_thumbs.append({"nm": nm, "color": LED_COLORS[nm], "calibrated": calibrated,
-                            "url": _spectral_url(f"{settings.MEDIA_URL}acquisitions/{acq.folder}/{sub}/{nm}nm.png")})
+                            "url": url, "thumb_url": url + "?thumb=1"})
     thumbs_calibrated = bool(band_thumbs) and all(b["calibrated"] for b in band_thumbs)
     return render(request, "pages/annotate.html", {
         "acq": acq, "ann": ann,
         "ref_image_url": _acquisition_ref_image_url(acq),
-        "band_thumbs": band_thumbs, "thumbs_calibrated": thumbs_calibrated,
+        "ref_is_rgb": bool(acq.folder and _acquisition_rgb_path(acq)),
+        "band_thumbs": band_thumbs,
+        "fluor_thumbs": _acquisition_fluor_thumbs(acq), "thumbs_calibrated": thumbs_calibrated,
         "refl_mode_label": acq.project.get_refl_mode_display() if acq.project else "",
         "prev_id": prev_id, "next_id": next_id,
         "current": idx + 1, "total": len(siblings),
@@ -3115,6 +4027,13 @@ requirements.txt           bibliotecas mínimas pra trabalhar com os dados e o n
   <nm>nm_cru.png           só quando uma banda NÃO tem calibração confiável no projeto:
                            a foto crua (8 bits) no lugar dela.
   rgb.png                  composição 660/520/460 nm, só pra visualização.
+  fluorescencia/<canal>.npy  FLUORESCÊNCIA (só se a rotina tinha etapas com filtro): float32,
+                           contagens por segundo acima do escuro -- o valor MEDIDO, comparável
+                           entre imagens (não depende da exposição). Ler com numpy.load.
+                           Canal = "<LED>_F<corte do filtro>", ex.: 365_F650 = LED 365 nm,
+                           filtro passa-alta de 650 nm. Não tem fundo descontado.
+  fluorescencia/<canal>.png  a mesma imagem pra olhar: 8 bits, 0 = 0 e 255 = escala do canal
+                           (escala_exibicao, a mesma em todas as imagens do projeto).
 
 anotacoes.json -- todos os caminhos são RELATIVOS a esta pasta:
   exportado_em, bandas_nm, reflectancia_escala (255)
@@ -3128,6 +4047,8 @@ anotacoes.json -- todos os caminhos são RELATIVOS a esta pasta:
                 calibrada agora com a calibração atual do projeto)
     bandas_calibradas / bandas_cruas: quais bandas (nm) saíram em reflectância e
                                       quais foram cruas por falta de calibração
+    fluorescencia: {{canal: {{rotulo, npy, png, escala_exibicao (contagens/s = 255 no png),
+                   led_nm, filtro, exposicao_ms}}}}  -- vazio sem etapas de fluorescência
     amostras: lista, numerada em linhas (de cima pra baixo, esquerda pra direita).
       Cada amostra junta os contornos que caem na mesma semente (o centro de um
       dentro do outro): ex. o box, o ponto e o polígono da semente 1.
@@ -3296,6 +4217,13 @@ def export_samples(request):
             projects[proj.id] = {"nome": proj.name, "modo_calibracao": proj.refl_mode,
                                  "observacao_parametrizacao": proj.param_note or "",
                                  "_pasta": _safe_name(proj.name, f"projeto_{proj.id}")}
+    # escala fixa dos canais (garante PNGs coerentes antes de copiar)
+    fluor_scales = {}
+    for a in anns:
+        proj = a.acquisition.project
+        if proj.id not in fluor_scales:
+            _ensure_fluor_scales(proj)
+            fluor_scales[proj.id] = dict(proj.fluor_scale or {})
     jobs, used = [], set()
     for a in anns:
         acq = a.acquisition
@@ -3343,12 +4271,29 @@ def export_samples(request):
                     rgb_path = _acquisition_rgb_path(acq)
                     if rgb_path:
                         zf.write(rgb_path, f"{folder}/rgb.png")
+                    fluo = {}
+                    for meta in (acq.fluorescence or []):
+                        key = meta.get("key")
+                        npy = os.path.join(base, FLUOR_DIR, f"{key}.npy")
+                        if not key or not os.path.exists(npy):
+                            continue
+                        entry = {"rotulo": _fluor_label(meta), "npy": f"{folder}/fluorescencia/{key}.npy",
+                                 "png": None, "escala_exibicao": fluor_scales.get(acq.project_id, {}).get(key),
+                                 "led_nm": int(meta["led"]), "filtro": meta.get("filter_name"),
+                                 "exposicao_ms": meta.get("exposure_ms")}
+                        zf.write(npy, entry["npy"])
+                        png = os.path.join(base, FLUOR_DIR, f"{key}.png")
+                        if os.path.exists(png):
+                            entry["png"] = f"{folder}/fluorescencia/{key}.png"
+                            zf.write(png, entry["png"])
+                        fluo[key] = entry
                     images.append({
                         "imagem": acq.name or f"acq_{acq.id}", "aquisicao_id": acq.id, "projeto_id": acq.project_id,
                         "capturada_em": acq.created.strftime("%Y-%m-%d %H:%M:%S"),
                         "rotulo_imagem": img_label, "observacao": note,
                         "largura": size[0] if size else None, "altura": size[1] if size else None,
                         "pasta": folder, "rgb": f"{folder}/rgb.png" if rgb_path else None, "bandas": bands,
+                        "fluorescencia": fluo,
                         "calibracao": calib_source if bands_ok else None,
                         "bandas_calibradas": bands_ok, "bandas_cruas": bands_raw,
                         "amostras": samples})
@@ -3359,6 +4304,7 @@ def export_samples(request):
                     report(0.95 * (k + 1) / len(jobs))
                 index = {"exportado_em": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                          "bandas_nm": [int(nm) for nm in LED_BANDS], "reflectancia_escala": 255,
+                         "fluorescencia_unidade": "contagens/s acima do escuro (float32, .npy)",
                          "projetos": {str(pid): {k: v for k, v in p.items() if not k.startswith("_")}
                                       for pid, p in projects.items()},
                          "imagens": images}
@@ -3986,7 +4932,7 @@ def _roi_classifier_dataset(project):
     band_list = list(LED_BANDS.keys())
     rois = (ROIMeasurement.objects.filter(project=project)
             .select_related('acquisition', 'acquisition__annotation'))
-    X, y = [], []
+    usable = []
     for r in rois:
         refl = r.reflectance or {}
         if not all(refl.get(b) is not None for b in band_list):
@@ -3994,8 +4940,20 @@ def _roi_classifier_dataset(project):
         condition = _condition_of(r.acquisition)
         if condition == NO_CONDITION_LABEL:
             continue
-        X.append([refl[b] for b in band_list])
+        usable.append((r, condition))
+    # Fluorescencia entra como feature extra ("F:<canal>", valor liquido)
+    # so nos canais que TODOS os ROIs usaveis tem -- um ROI sem o canal
+    # (ex.: aquisicao feita antes de a etapa existir) nao pode virar buraco no X.
+    fluor_keys = None
+    for r, _c in usable:
+        ks = {k for k, v in (r.fluorescence or {}).items() if v.get("net") is not None}
+        fluor_keys = ks if fluor_keys is None else (fluor_keys & ks)
+    fluor_keys = sorted(fluor_keys or [])
+    X, y = [], []
+    for r, condition in usable:
+        X.append([r.reflectance[b] for b in band_list] + [r.fluorescence[k]["net"] for k in fluor_keys])
         y.append(condition)
+    band_list = band_list + [f"F:{k}" for k in fluor_keys]
     class_counts = {}
     for c in y:
         class_counts[c] = class_counts.get(c, 0) + 1

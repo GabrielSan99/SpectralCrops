@@ -5,6 +5,7 @@ import glob
 import re
 import subprocess
 import cv2
+import numpy as np
 from PIL import Image
 
 
@@ -59,7 +60,20 @@ class ArducamCamera:
             # sob demanda na primeira captura (ver _ensure_open).
             cls._instance.device_index = device_index
             cls._instance.cap = None
+            cls._instance.fourcc = cls.FOURCC   # formato atual (ver set_fourcc)
         return cls._instance
+
+    # Quadros cuja MEDIA vira a foto de reflectancia no modo YUYV (menos ruido;
+    # a 10 fps sao ~0,4 s, bem dentro do tempo de estabilizacao do LED)
+    REFL_AVG_FRAMES = 4
+
+    def set_fourcc(self, fourcc):
+        """Escolhe o formato das proximas aberturas ("MJPG" ou "YUYV" -- ver
+        Project.capture_mode). Se mudou, fecha o device pra reabrir no novo."""
+        with ArducamCamera._lock:
+            if fourcc != self.fourcc:
+                self.release()
+                self.fourcc = fourcc
 
     NAME_MATCH = "ardu"  # trecho (minusculo) do nome do dispositivo a procurar
 
@@ -93,7 +107,7 @@ class ArducamCamera:
         if not cap.isOpened():
             cap.release()
             return None
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self.FOURCC))
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self.fourcc))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.WIDTH)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.HEIGHT)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # sempre o frame mais recente, sem fila acumulando atraso
@@ -230,12 +244,17 @@ class ArducamCamera:
                 self.cap.set(cv2.CAP_PROP_EXPOSURE, exposure)
             deadline = time.time() + warmup_seconds
             frame = None
+            recent = []   # ultimos quadros (so usado no YUYV, pra media)
             while time.time() < deadline:
                 ret, f = self.cap.read()
                 if ret:
                     frame = f
+                    recent = (recent + [f])[-self.REFL_AVG_FRAMES:]
             if frame is None:
-                frame = self._capture_frame()
+                return self._capture_frame()
+            if self.fourcc == "YUYV" and len(recent) > 1:
+                # media dos ultimos quadros: menos ruido, mesmo brilho
+                return np.rint(np.mean(recent, axis=0)).astype(np.uint8)
             return frame
 
     # Faixa real do controle exposure_time_absolute (conferida com
@@ -299,6 +318,80 @@ class ArducamCamera:
             exposure = (raw_exposure if raw_exposure is not None
                        and self.EXPOSURE_MIN <= raw_exposure <= self.EXPOSURE_MAX else None)
             return frame, exposure
+
+    # ── Captura de FLUORESCENCIA (sinal fraco, exposicao longa) ─────────────
+    # No MJPG (100 fps) a camera corta a exposicao em ~10 ms, por maior que
+    # seja o exposure_time_absolute pedido -- medido na bancada (2026-12-06/07):
+    # 10/50/200/500 ms davam o MESMO brilho. No YUYV 1280x800 (10 fps) a
+    # exposicao responde linear ate ~40 ms e satura dai pra cima. E ligar
+    # exposure_dynamic_framerate faz a camera parar de entregar quadros.
+    # Entao fluorescencia = YUYV, quadros de ate FLUOR_FRAME_MAX e a MEDIA de
+    # varios quadros pra chegar no tempo total pedido (mesmo efeito de uma
+    # exposicao longa em sinal/ruido, sem estourar o limite por quadro).
+    FLUOR_FOURCC = "YUYV"
+    FLUOR_FRAME_MAX = 400       # 40 ms, unidade 0,1 ms (limite linear medido)
+    FLUOR_DISCARD = 3           # quadros descartados apos mudar exposicao/LED
+
+    @classmethod
+    def fluor_plan(cls, total_units):
+        """Divide o tempo total pedido (0,1 ms) em n quadros iguais de no
+        maximo FLUOR_FRAME_MAX. Retorna (exposicao_por_quadro, n)."""
+        total_units = max(1, int(total_units))
+        n = max(1, -(-total_units // cls.FLUOR_FRAME_MAX))   # teto da divisao
+        return max(1, round(total_units / n)), n
+
+    def _open_fluor(self):
+        cap = cv2.VideoCapture(self.device_index, cv2.CAP_V4L2)
+        if not cap.isOpened():
+            cap.release()
+            return None
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self.FLUOR_FOURCC))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.WIDTH)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.HEIGHT)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        return cap
+
+    def capture_fluor_mean(self, frame_units, n, before_lit=None):
+        """Abre a camera em YUYV, fixa a exposicao manual em `frame_units`
+        (0,1 ms) e devolve (escuro, aceso): a MEDIA de `n` quadros em cinza
+        (float32) com os LEDs apagados e depois com o LED aceso. `before_lit`
+        e chamado entre as duas (acende o LED). O escuro e tirado na hora,
+        nas mesmas condicoes da medida -- corrige nivel de preto do sensor,
+        ruido termico e luz ambiente daquele momento.
+
+        Fecha o device no fim: a proxima captura normal reabre em MJPG
+        (ver _ensure_open). Retorna (None, None) se a camera falhar."""
+        with ArducamCamera._lock:
+            self.release()   # a proxima captura normal reabre no self.fourcc
+            cap = self._open_fluor()
+            if cap is None:
+                return None, None
+            try:
+                ok, _err = self.apply_controls({"auto_exposure": self.V4L2_AUTO_EXPOSURE_MANUAL,
+                                                "exposure_time_absolute": int(frame_units)})
+                if not ok:
+                    return None, None
+
+                def mean_of(k):
+                    for _ in range(self.FLUOR_DISCARD):
+                        cap.read()
+                    acc, got = None, 0
+                    for _ in range(k):
+                        ret, f = cap.read()
+                        if not ret or f is None:
+                            continue
+                        g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                        acc = g if acc is None else acc + g
+                        got += 1
+                    return acc / got if got else None
+
+                dark = mean_of(n)
+                if before_lit:
+                    before_lit()
+                lit = mean_of(n)
+                return dark, lit
+            finally:
+                cap.release()
 
     def save_frame(self, filename, folder=""):
         with ArducamCamera._lock:

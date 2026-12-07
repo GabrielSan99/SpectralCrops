@@ -43,8 +43,11 @@ def create_default_project_for_new_user(sender, instance, created, **kwargs):
         return
     if Project.objects.filter(owner=instance).exists():
         return
-    from .views import _ensure_param_rows
+    from .views import _clone_param_rows, _ensure_param_rows, _reference_project
     project = Project.objects.create(owner=instance, name="Projeto Inicial", is_default=True)
+    # herda a parametrizacao do "Projeto inicial" do Admin (referencia do
+    # sistema); _ensure_param_rows so completa o que faltar
+    _clone_param_rows(_reference_project(), project)
     _ensure_param_rows(project)
 
 

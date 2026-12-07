@@ -65,6 +65,9 @@
     .badge.refl { background: #e3f6e9; color: #1c7a3d; }
     :root[data-theme="dark"] .badge.refl { background: #133024; color: #6ee7b7; }
     .empty { padding: 3rem 1rem; text-align: center; color: var(--muted2); }
+    th.fluor-col { color: #2a7a3a; }
+    td.fluor-col { background: rgba(42,122,58,.05); }
+    td.pred-miss { color: #b91c1c; font-weight: 600; }
   </style>
 </head>
 <body>
@@ -128,6 +131,45 @@
     </table>
   </div>
   {% endif %}
+  {% if fluor_cols %}
+  <h3>Fluorescência — líquido (contagens/s)</h3>
+  <p class="stats-hint">Sinal médio no ROI menos o fundo (mediana de um anel ao redor do ROI, sem outros ROIs). Escala relativa: só compare valores do mesmo canal.</p>
+  <div class="table-wrap">
+    <table class="stats-table">
+      <thead><tr><th>Condição</th>{% for c in fluor_cols %}<th class="num">{{ c }}</th>{% endfor %}</tr></thead>
+      <tbody>
+        {% for srow in stats_fluor %}
+        <tr>
+          <td>{{ srow.condition }}</td>
+          {% for s in srow.values %}
+          <td class="num">{% if s %}{{ s.mean|floatformat:0 }}{% if s.std %} ± {{ s.std|floatformat:0 }}{% endif %} <span class="stat-n">(n={{ s.n }})</span>{% else %}—{% endif %}</td>
+          {% endfor %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if cls_info %}
+<div class="stats-wrap">
+  <h2>Classificador espectral</h2>
+  <p class="stats-hint">{{ cls_info.algorithm }} treinado em {{ cls_info.trained_at }} com {{ cls_info.n_samples }} ROIs e {{ cls_info.features }} features{% if cls_info.cv_accuracy is not None %} — acurácia na validação cruzada {% widthratio cls_info.cv_accuracy 1 100 %}%{% endif %}.
+  A coluna <strong>Previsão</strong> mostra a classe que o modelo dá a cada ROI. Atenção: ROIs usados no treino tendem a acertar mais do que amostras novas — a acurácia honesta é a da validação cruzada.</p>
+  {% if pred_agreement %}
+  <div class="table-wrap">
+    <table class="stats-table">
+      <thead><tr><th>Condição</th><th class="num">ROIs com previsão</th><th class="num">Previsão = condição</th></tr></thead>
+      <tbody>
+        {% for a in pred_agreement %}
+        <tr><td>{{ a.condition }}</td><td class="num">{{ a.n }}</td><td class="num">{{ a.hits }} ({{ a.pct }}%)</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
 </div>
 {% endif %}
 
@@ -146,6 +188,8 @@
         <th class="num" title="Maior distância em Y entre os pontos do contorno -- mesma ressalva da largura">Altura (bbox)</th>
         <th>Tipo</th>
         {% for nm in bands %}<th class="num">{{ nm }}nm</th>{% endfor %}
+        {% for c in fluor_cols %}<th class="num fluor-col" title="Fluorescência líquida (sinal − fundo), contagens/s">{{ c }}</th>{% endfor %}
+        {% if cls_info %}<th title="Classe prevista pelo classificador espectral do projeto (confiança entre parênteses, quando o algoritmo dá)">Previsão</th>{% endif %}
       </tr>
     </thead>
     <tbody>
@@ -162,6 +206,8 @@
         <td class="num">{{ row.bbox_h }}</td>
         <td><span class="badge {% if row.is_reflectance %}refl{% endif %}" title="{% if not row.is_reflectance %}Sem calibração de reflectância no momento da medição -- mostrando bruto 0-255 como única informação disponível{% endif %}">{% if row.is_reflectance %}reflectância %{% else %}bruto 0-255{% endif %}</span></td>
         {% for v in row.values %}<td class="num">{{ v|default_if_none:"—" }}</td>{% endfor %}
+        {% for v in row.fluor_values %}<td class="num fluor-col">{% if v is None %}—{% else %}{{ v|floatformat:0 }}{% endif %}</td>{% endfor %}
+        {% if cls_info %}<td class="{% if row.pred and row.pred != row.condition and row.condition != 'sem grupo' %}pred-miss{% endif %}">{% if row.pred %}{{ row.pred }}{% if row.pred_conf is not None %} <span class="stat-n">({% widthratio row.pred_conf 1 100 %}%)</span>{% endif %}{% else %}—{% endif %}</td>{% endif %}
       </tr>
       {% endfor %}
     </tbody>

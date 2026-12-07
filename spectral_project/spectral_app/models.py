@@ -23,6 +23,37 @@ class FilterPosition(models.Model):
         return f"Filtro {self.index}: {self.name}"
 
 
+# Valor de RoutineStep.led que significa "todos os LEDs" (etapa de
+# reflectancia), em vez de um comprimento de onda especifico.
+ROUTINE_LED_ALL = "all"
+
+
+class RoutineStep(models.Model):
+    """Uma etapa da rotina de analise do projeto (tela de Parametrizacao):
+    qual LED acender (um comprimento de onda de LED_BANDS, ou ROUTINE_LED_ALL
+    = reflectancia com todos) e em qual posicao de filtro (FilterPosition.index,
+    1..6). `order` define a sequencia (1, 2, 3...).
+
+    Tipo: filtro "Vazio" = reflectancia (as 8 bandas de sempre, etapa 1,
+    obrigatoria); qualquer outro filtro = FLUORESCENCIA, capturada com
+    exposure_ms (tempo total, ver ArducamCamera.capture_fluor_mean) e o LED
+    em brilho maximo. A aquisicao executa a rotina (ver views.py:
+    _routine_plan / data_acquisition_capture)."""
+    project = models.ForeignKey('Project', on_delete=models.CASCADE, related_name='routine_steps')
+    order = models.PositiveSmallIntegerField()
+    led = models.CharField(max_length=8)              # "all" ou "365", "400", ...
+    filter_index = models.PositiveSmallIntegerField()  # 1..6
+    # so pras etapas de fluorescencia: tempo TOTAL de exposicao em ms (a
+    # captura divide em quadros de ate 40 ms e tira a media)
+    exposure_ms = models.FloatField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["order"]
+
+    def __str__(self):
+        return f"Etapa {self.order}: LED {self.led} / filtro {self.filter_index}"
+
+
 class GeometricCalibration(models.Model):
     """Calibracao espacial mm/pixel, obtida de um QR de tamanho conhecido
     (o tamanho vem codificado no conteudo do proprio QR). Uma por projeto --
@@ -141,6 +172,23 @@ class Project(models.Model):
         PIXEL = "pixel", "Pixel a pixel"
 
     refl_mode = models.CharField(max_length=10, choices=ReflectanceMode.choices, default=ReflectanceMode.MEAN)
+
+    class CaptureMode(models.TextChoices):
+        # Formato da camera nas capturas de REFLECTANCIA (e no stream) desse projeto.
+        # "mjpg": o de sempre -- 100 fps, a camera CORTA a exposicao em ~10 ms
+        #         (qualquer valor maior no campo vira ~10 ms na pratica).
+        # "yuyv": sem compressao, 10 fps -- a exposicao vale de verdade ate ~40 ms
+        #         (medido na bancada em 2026-12-07) e a foto e a media de 4 quadros.
+        # Projetos que ja existiam continuam "mjpg" (migration 0039): as calibracoes
+        # e aquisicoes deles foram feitas assim, trocar o modo quebraria a conta.
+        MJPG = "mjpg", "Antigo (MJPG, exposição efetiva até 10 ms)"
+        YUYV = "yuyv", "Sem compressão (exposição real até 40 ms)"
+    capture_mode = models.CharField(max_length=4, choices=CaptureMode.choices, default=CaptureMode.YUYV)
+    # Escala de EXIBICAO da fluorescencia por canal: {"365_F650": 2000.0, ...}
+    # = quantas contagens/s viram o topo da cor. Fixa por projeto, pra todas
+    # as imagens de um canal serem comparaveis entre si (o valor medido de
+    # verdade fica no .npy e nao depende disso).
+    fluor_scale = models.JSONField(default=dict, blank=True)
     created = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -167,6 +215,13 @@ class DataAcquisition(models.Model):
     name = models.CharField(max_length=200, blank=True)
     folder = models.CharField(max_length=200, blank=True)
     created = models.DateTimeField(auto_now_add=True)
+    # Canais de fluorescencia capturados (etapas da rotina com filtro), na
+    # ordem da rotina: [{"key": "365_F700", "led": "365", "filter_index": 6,
+    # "filter_name":, "cutoff_nm":, "exposure_ms":, "frame_ms":, "frames":}].
+    # Arquivos em <folder>/fluorescence/<key>.npy (float32, contagens/s acima
+    # do escuro), <key>.png (so exibicao) e raw/<key>.png (media acesa, crua).
+    # Vazio em aquisicao sem fluorescencia (inclusive todas as antigas).
+    fluorescence = models.JSONField(default=list, blank=True)
 
     class Meta:
         ordering = ["-created"]
@@ -206,6 +261,11 @@ class ROIMeasurement(models.Model):
     contour = models.JSONField(default=dict, blank=True)
     means = models.JSONField(default=dict)                    # {"365": 12.3, ..., "850": 45.6}
     reflectance = models.JSONField(default=dict, blank=True)
+    # Fluorescencia por canal (DataAcquisition.fluorescence), em contagens/s
+    # acima do escuro: {"365_F650": {"signal": media no ROI, "background":
+    # mediana num anel em volta do ROI (sem outros ROIs), "net": signal -
+    # background}}. O fundo desconta o que a placa/fita fluoresce sozinha.
+    fluorescence = models.JSONField(default=dict, blank=True)
 
     # Geometria (area + caixa delimitadora), calculada no momento do
     # roi_measurement_compute -- SEMPRE em pixel (nao depende de calibracao);
