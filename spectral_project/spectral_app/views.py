@@ -490,11 +490,28 @@ _reflectance_lock = threading.Lock()
 # a calibracao (ou o hardware por tras dela) melhorar.
 MIN_REFLECTANCE_RANGE = 15
 
-# Media bruta (0-255) acima disso conta como ROI SATURADO -- o sensor e de 8
-# bits, entao uma media de ROI tao perto do teto so acontece quando quase
-# todo pixel ali ja bateu em 255 (nao e "muito claro", e clipado/sem
-# informacao real).
-SATURATION_RAW_THRESHOLD = 250
+# Teto REAL desta camera (Arducam OV9281, imagem em cinza): estoura em ~243,
+# nao em 255 (medido 2026-12-07: PTFE estourado = 243 cravado na placa inteira,
+# nos dois modos de captura). Media bruta acima de SATURATION_RAW_THRESHOLD
+# conta como SATURADO -- nao e "muito claro", e clipado/sem informacao real.
+# Era 250 ate 2026-12-07, acima do teto: nada nunca era marcado como saturado.
+SENSOR_CEILING_RAW = 243
+SATURATION_RAW_THRESHOLD = 240
+
+# Branco de referencia (PTFE) ideal: alto, mas longe do teto. Acima de
+# WHITE_HIGH_RAW a calibracao 100% avisa (perto de estourar = reflectancia
+# superestimada); o ajuste automatico mira PTFE_TARGET_RAW no p95 da placa.
+WHITE_HIGH_RAW = 225
+PTFE_TARGET_RAW = 205
+PTFE_TOLERANCE_RAW = 10
+PTFE_METRIC_PERCENTILE = 95
+PTFE_MAX_ITERATIONS = 6
+PTFE_SETTLE_SECONDS = 0.8      # depois de trocar a exposicao (LED ja estabilizado)
+PTFE_MJPG_MAX_EXPOSURE = 100   # no MJPG nada acima de ~10 ms muda o brilho
+PTFE_START_MAX_EXPOSURE = 100  # 1o chute no maximo 10 ms: comecar estourado custa fotos
+PTFE_LED_BUDGET_SECONDS = 4.5  # aceso por ciclo (< LED_MAX_ON_SECONDS, com folga)
+PTFE_LED_REST_SECONDS = 3.0    # apagado entre um ciclo e outro da mesma banda
+PTFE_BAND_MAX_SECONDS = 20.0   # tempo maximo procurando por banda (fica com o melhor ate ali)
 
 # Padrao de reflectancia do app (decisao do usuario, 2026-10-12): todo pixel e
 # limitado a 0-100% ANTES de qualquer media -- o branco de referencia e o teto.
@@ -509,12 +526,61 @@ SATURATION_RAW_THRESHOLD = 250
 _led_last = {}
 
 
-def _led_set(pi, pin, dc):
-    """Aplica dc (0-255) numa banda. Em modo nao-PWM, qualquer dc>0 = full on."""
+# Nenhum LED fica aceso CONTINUAMENTE por mais que isso (exigencia do usuario,
+# 2026-12-07). Toda rotina foi desenhada pra ficar abaixo (captura ~3 s por
+# banda); _led_set ainda arma um desligamento forcado como rede de seguranca --
+# conta desde o momento em que a banda ACENDEU (reacender/mudar o brilho com
+# ela ja acesa NAO reinicia a contagem).
+LED_MAX_ON_SECONDS = 5.0
+_led_on_since = {}       # pin -> time.monotonic() de quando acendeu
+_led_guard_timers = {}   # pin -> threading.Timer do desligamento forcado
+_led_guard_lock = threading.Lock()
+
+
+def _led_write(pi, pin, dc):
     if LED_PWM:
         pi.set_PWM_dutycycle(pin, dc)
     else:
         pi.write(pin, 1 if dc > 0 else 0)
+
+
+def _led_guard_off(pi, pin, since):
+    with _led_guard_lock:
+        if _led_on_since.get(pin) != since:
+            return   # ja apagou (e talvez reacendeu) nesse meio tempo
+        _led_on_since.pop(pin, None)
+        _led_guard_timers.pop(pin, None)
+    try:
+        _led_write(pi, pin, 0)
+    finally:
+        print(f"LED do pino {pin} apagado a forca: {LED_MAX_ON_SECONDS:g} s aceso sem parar")
+
+
+def _led_set(pi, pin, dc):
+    """Aplica dc (0-255) numa banda. Em modo nao-PWM, qualquer dc>0 = full on.
+    Garante LED_MAX_ON_SECONDS: ao acender, arma o desligamento forcado."""
+    _led_write(pi, pin, dc)
+    with _led_guard_lock:
+        if dc > 0:
+            if pin not in _led_on_since:
+                since = time.monotonic()
+                _led_on_since[pin] = since
+                t = threading.Timer(LED_MAX_ON_SECONDS, _led_guard_off, args=(pi, pin, since))
+                t.daemon = True
+                _led_guard_timers[pin] = t
+                t.start()
+        else:
+            _led_on_since.pop(pin, None)
+            t = _led_guard_timers.pop(pin, None)
+            if t:
+                t.cancel()
+
+
+def _led_on_seconds(pin):
+    """Ha quantos segundos essa banda esta acesa sem parar (0 se apagada)."""
+    with _led_guard_lock:
+        since = _led_on_since.get(pin)
+    return time.monotonic() - since if since else 0.0
 
 
 # ── Auto-desligamento das bandas NO SERVIDOR ──────────────────────────
@@ -1129,6 +1195,8 @@ def parameterization(request):
                    "fluor_frame_max_ms": ArducamCamera.FLUOR_FRAME_MAX / 10,
                    "led_cutoff_margin_nm": LED_CUTOFF_MARGIN_NM,
                    "has_refl_calibration": bool(refl or refl0),
+                   "white_warnings": _white_warnings(refl.means) if refl else [],
+                   "white_high_raw": WHITE_HIGH_RAW, "ptfe_target_raw": PTFE_TARGET_RAW,
                    "fluor_scale_rows": _fluor_scale_rows(project)})
 
 
@@ -1582,14 +1650,13 @@ def param_geo_frame(request):
     frame = None
     try:
         _led_set(pi, pin, bp.intensity if bp else BAND_DEFAULT_INTENSITY)
-        # exposicao SEMPRE automatica aqui, independente do tempo manual
-        # configurado pra essa banda ou do toggle do projeto -- a calibracao
-        # espacial so precisa ENXERGAR o QR bem exposto pra medir os 4 cantos
-        # em pixels, essa foto nunca entra na conta de reflectancia (que e
-        # quem precisa de exposicao fixa/comparavel entre bandas). Automatico
-        # e mais robusto contra um tempo manual mal ajustado deixando a foto
-        # escura ou estourada demais pro QRCodeDetector enxergar.
-        frame, _exposure = camera.capture_stabilized_auto(BAND_AUTO_EXPOSE_SECONDS)
+        # Era exposicao AUTOMATICA com 8 s de LED aceso (tempo pro automatico
+        # convergir) -- passava do limite LED_MAX_ON_SECONDS. Agora usa a
+        # exposicao manual da banda (a mesma das capturas, ajustada pelo PTFE),
+        # com a estabilizacao normal de 3 s. Se o QR nao for detectado, a
+        # mensagem de erro sugere ajustar a exposicao.
+        frame = camera.capture_stabilized(LED_STABILIZE_SECONDS,
+                                          exposure=_capture_exposure(_ensure_camera_settings(project), bp))
     finally:
         _led_set(pi, pin, 0)
         camera.release()
@@ -1600,7 +1667,8 @@ def param_geo_frame(request):
     if points is None:
         return JsonResponse({"ok": False, "band": nm,
                              "error": "Nenhum QR detectado no frame — confira se ele está visível, "
-                                      "focado e iluminado na imagem abaixo.",
+                                      "focado e iluminado na imagem abaixo. Se estiver escuro ou estourado, "
+                                      "ajuste a exposição dessa banda (Iluminação) ou escolha outra banda.",
                              **_qr_debug_payload(frame)}, status=422)
 
     qr_mm = _qr_mm_from_content(data)
@@ -1770,13 +1838,15 @@ def param_reflectance_compute(request):
     except (KeyError, ValueError, TypeError):
         return JsonResponse({"ok": False, "error": "Bounding box inválida."}, status=400)
 
-    means = {}
+    means, sat_pct = {}, {}
     for nm, frame in frames.items():
         fh, fw = frame.shape[:2]
         x0, y0 = min(x, fw - 1), min(y, fh - 1)
         x1, y1 = min(x + w, fw), min(y + h, fh)
         crop = frame[y0:y1, x0:x1]
         means[nm] = round(float(crop.mean()), 2) if crop.size else 0.0
+        gray = crop if crop.ndim == 2 else cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        sat_pct[nm] = round(float((gray >= SATURATION_RAW_THRESHOLD).mean() * 100), 1) if crop.size else 0.0
 
     # uma calibracao de reflectancia 100% por projeto -- a nova SUBSTITUI a
     # anterior (nao acumula linha no banco a cada captura/recalculo de bbox)
@@ -1796,7 +1866,123 @@ def param_reflectance_compute(request):
     # a bbox e recalcular quantas vezes quiser sobre as MESMAS fotos. So e
     # substituida quando uma nova captura acontecer (param_reflectance_capture).
 
-    return JsonResponse({"ok": True, "means": means})
+    return JsonResponse({"ok": True, "means": means, "warnings": _white_warnings(means, sat_pct)})
+
+
+def _white_warnings(means, sat_pct=None):
+    """Bandas em que o branco (PTFE) esta estourado ou perto disso:
+    [{"nm", "level", "pct_scale", "sat_pct"}]. Com o branco no teto, a
+    reflectancia das amostras sai superestimada -- baixar exposicao/LED."""
+    out = []
+    for nm, v in (means or {}).items():
+        sp = (sat_pct or {}).get(nm, 0.0)
+        if v is not None and (v >= WHITE_HIGH_RAW or sp >= 1.0):
+            out.append({"nm": nm, "level": round(v), "pct_scale": round(100 * v / SENSOR_CEILING_RAW),
+                        "sat_pct": sp})
+    return out
+
+
+@login_required
+@require_unlocked
+def param_band_ptfe_expose(request):
+    """Ajuste automatico da exposicao de cada banda olhando o PTFE: com a placa
+    na frente da camera (roda no Vazio), acende cada banda na intensidade
+    configurada e procura a exposicao em que o p95 da imagem (= parte mais
+    clara da placa) fica em ~PTFE_TARGET_RAW -- alto, mas longe do teto da
+    camera (SENSOR_CEILING_RAW). Resposta do sensor e linear acima do nivel de
+    preto, entao cada passo corrige proporcionalmente; estourado, divide por 3.
+    NAO salva: devolve os valores pra tela preencher os campos de cada banda
+    (o usuario confere e salva). A intensidade do LED nunca e mexida (se nem a maior
+    exposicao chega no alvo, avisa pra subir o LED; se nem a menor fica abaixo
+    do teto, avisa pra baixar)."""
+    if request.method != 'POST':
+        return JsonResponse({"error": "POST"}, status=405)
+    project = _get_active_project(request)
+    if not project:
+        return JsonResponse({"ok": False, "error": "Selecione um projeto na Home."}, status=400)
+    if not _stop_active_stream():
+        return JsonResponse({"ok": False,
+            "error": "O stream anterior ainda está encerrando, tente de novo."}, status=503)
+    pi = get_pi()
+    _use_capture_mode(project)
+    try:
+        _goto_filter(pi, _empty_filter(project), home=True)
+    except FilterMoveError as e:
+        return JsonResponse({"ok": False, "error": str(e)}, status=409)
+    top = _max_refl_exposure(project) if _is_yuyv(project) else min(_max_refl_exposure(project),
+                                                                     PTFE_MJPG_MAX_EXPOSURE)
+    bparams = _band_capture_params(project)
+    for nm in LED_BANDS:
+        _cancel_led_off(nm)
+    for pin in LED_BANDS.values():
+        _led_set(pi, pin, 0)
+
+    def level(frame):
+        g = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        return float(np.percentile(g, PTFE_METRIC_PERCENTILE))
+
+    results = {}
+    try:
+        dark_frame = camera.capture_stabilized(1.0, exposure=100)
+        dark = float(np.median(dark_frame if dark_frame.ndim == 2 else
+                               cv2.cvtColor(dark_frame, cv2.COLOR_BGR2GRAY))) if dark_frame is not None else 22.0
+        for nm, pin in LED_BANDS.items():
+            bp = bparams.get(nm)
+            intensity = bp.intensity if bp else BAND_DEFAULT_INTENSITY
+            if not intensity:
+                results[nm] = {"status": "led_off"}
+                continue
+            e = max(1, min(top, PTFE_START_MAX_EXPOSURE, bp.exposure_time_absolute if bp else 157))
+            _led_set(pi, pin, intensity)
+            history, warm = [], LED_STABILIZE_SECONDS
+            band_t0 = time.monotonic()
+            for _ in range(PTFE_MAX_ITERATIONS):
+                if time.monotonic() - band_t0 > PTFE_BAND_MAX_SECONDS:
+                    break   # limite de tempo da banda: fica com a melhor medida ate aqui
+                if _led_on_seconds(pin) + PTFE_SETTLE_SECONDS + 0.3 > PTFE_LED_BUDGET_SECONDS:
+                    # nao cabe mais uma foto nesse ciclo: apaga, descansa e
+                    # reacende (com a estabilizacao inteira de novo)
+                    _led_set(pi, pin, 0)
+                    time.sleep(PTFE_LED_REST_SECONDS)
+                    _led_set(pi, pin, intensity)
+                    warm = LED_STABILIZE_SECONDS
+                frame = camera.capture_stabilized(warm, exposure=e)
+                warm = PTFE_SETTLE_SECONDS
+                if frame is None:
+                    break
+                m = level(frame)
+                history.append((e, m))
+                if m < SATURATION_RAW_THRESHOLD and abs(m - PTFE_TARGET_RAW) <= PTFE_TOLERANCE_RAW:
+                    break
+                if m >= SATURATION_RAW_THRESHOLD:
+                    new = max(1, e // 3)
+                else:
+                    new = round(e * (PTFE_TARGET_RAW - dark) / max(m - dark, 1.0))
+                    new = max(1, min(top, new))
+                if new == e:
+                    break   # preso no limite (1 ou top)
+                e = new
+            _led_set(pi, pin, 0)
+            ok_hist = [(ee, mm) for ee, mm in history if mm < SATURATION_RAW_THRESHOLD]
+            if not history:
+                results[nm] = {"status": "camera"}
+            elif not ok_hist:
+                results[nm] = {"status": "min", "exposure": 1, "level": round(history[-1][1])}
+            else:
+                ee, mm = min(ok_hist, key=lambda t: abs(t[1] - PTFE_TARGET_RAW))
+                status = "ok" if abs(mm - PTFE_TARGET_RAW) <= 2 * PTFE_TOLERANCE_RAW else (
+                    "max" if mm < PTFE_TARGET_RAW and ee >= top else "approx")
+                results[nm] = {"status": status, "exposure": ee, "level": round(mm)}
+    finally:
+        for pin in LED_BANDS.values():
+            _led_set(pi, pin, 0)
+        camera.release()
+
+    for r in results.values():
+        if "exposure" in r:
+            r["exposure_ms"] = exposure_units_to_ms_str(r["exposure"])
+    return JsonResponse({"ok": True, "results": results, "target": PTFE_TARGET_RAW,
+                         "dark": round(dark, 1)})
 
 
 @login_required
@@ -1912,6 +2098,11 @@ def param_band_auto_expose(request):
     seriam ignorados na proxima captura."""
     if request.method != 'POST':
         return JsonResponse({"error": "POST"}, status=405)
+    # Desativado em 2026-12-07: deixava cada LED 8 s aceso (passa de
+    # LED_MAX_ON_SECONDS) e nao tinha mais botao na tela -- substituido pelo
+    # "Ajustar exposicao pelo PTFE" (param_band_ptfe_expose).
+    return JsonResponse({"ok": False, "error": "Substituído pelo botão \"Ajustar exposição pelo PTFE\"."},
+                        status=410)
     project = _get_active_project(request)
     if not project:
         return JsonResponse({"ok": False, "error": "Selecione um projeto na Home."}, status=400)
@@ -2441,7 +2632,7 @@ def _capture_fluorescence(pi, entry):
     meta = {k: entry[k] for k in ("key", "led", "filter_index", "filter_name", "cutoff_nm", "exposure_ms")}
     meta.update({"frame_ms": frame_units / 10, "frames": n,
                  "dark_mean": round(float(dark.mean()), 2),
-                 "saturated_pct": round(float((lit >= 254).mean() * 100), 3)})
+                 "saturated_pct": round(float((lit >= SATURATION_RAW_THRESHOLD).mean() * 100), 3)})
     return {"meta": meta, "signal": signal.astype(np.float32),
             "lit": np.clip(lit, 0, 255).astype(np.uint8)}
 

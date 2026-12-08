@@ -85,6 +85,7 @@ urlpatterns = [
     path('parameterization/reflectance/mode/', views.param_refl_mode, name='param_refl_mode'),
     path('parameterization/capture-mode/', views.param_capture_mode, name='param_capture_mode'),
     path('parameterization/fluor-scale/', views.param_fluor_scale, name='param_fluor_scale'),
+    path('parameterization/bands/ptfe_expose/', views.param_band_ptfe_expose, name='param_band_ptfe_expose'),
     path('parameterization/bands/auto_expose/', views.param_band_auto_expose, name='param_band_auto_expose'),
     path('parameterization/save/', views.param_save, name='param_save'),
     path('parameterization/camera/save/', views.param_camera_save, name='param_camera_save'),

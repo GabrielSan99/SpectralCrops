@@ -105,6 +105,12 @@
     .mode-switch:disabled { opacity: .45; cursor: not-allowed; }
     .mode-desc { font-size: 0.8rem; color: var(--muted2); line-height: 1.5; margin-top: 0.7rem; }
     .mode-warn { font-size: 0.8rem; color: #b45309; margin-top: 0.5rem; }
+    .white-warn:empty { display: none; }
+    .ptfe-summary { font-size: 0.8rem; color: var(--muted2); margin: -0.4rem 0 0.8rem;
+                    display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .ptfe-summary:empty { display: none; }
+    .band-row.ptfe-filled .band-exposure { border-color: #16a34a; box-shadow: 0 0 0 2px rgba(22,163,74,.25); }
+    .band-row.ptfe-warn .band-exposure { border-color: #d97706; box-shadow: 0 0 0 2px rgba(217,119,6,.25); }
     @media (max-width: 900px) { .card.refl-mode-card { grid-column: 1 / -1; } }
     .card h2 { font-size: 0.78rem; font-weight: 700; letter-spacing: 0.1em;
                text-transform: uppercase; color: var(--muted2); margin-bottom: 1.1rem; }
@@ -509,6 +515,8 @@
             </h2>
             <fieldset class="lock-fieldset" {% if locked %}disabled{% endif %}>
             <div class="band-auto-row">
+              <button type="button" class="btn btn-sm" id="ptfe-expose-btn" onclick="ptfeExpose(this)"
+                      title="Com a placa PTFE na frente da câmera, acende cada banda e acerta a exposição até a parte mais clara da placa ficar em ~{{ ptfe_target_raw }} (de 255) — alto, mas sem estourar. Não mexe na intensidade dos LEDs. Leva de 1 a 2 minutos; cada LED fica no máximo ~4,5 s aceso por vez.">Ajustar exposição pelo PTFE</button>
               <label class="cam-toggle" id="band-auto-toggle">
                 <input type="checkbox" id="cam-auto_exposure" {% if cam.auto_exposure %}checked{% endif %}
                        onchange="onCamBool('auto_exposure', this.checked)">
@@ -524,6 +532,7 @@
               {% else %}<button type="button" class="btn btn-sm capture-mode-btn" onclick="setCaptureMode('{% if capture_yuyv %}mjpg{% else %}yuyv{% endif %}')">
                 {% if capture_yuyv %}Voltar ao modo antigo (MJPG){% else %}Usar modo sem compressão (até 40 ms){% endif %}</button>{% endif %}
             </p>
+            <div id="ptfe-summary" class="ptfe-summary"></div>
             {% for b in bands %}
             <div class="band-row" data-nm="{{ b.nm }}" style="--c: {{ b.color }}">
               <span class="band-dot"></span>
@@ -582,6 +591,7 @@
           </div>
           <div id="refl-chart" class="refl-chart"></div>
           <div id="refl-result" class="refl-means">{% if refl %}{% for nm, v in refl.means.items %}{{ nm }}nm: {{ v }}{% if not forloop.last %} · {% endif %}{% endfor %}{% else %}Depois da captura, arraste um retângulo sobre a região branca de referência.{% endif %}</div>
+          <div id="refl-warn" class="mode-warn white-warn">{% if white_warnings %}⚠ Branco estourado ou perto do teto da câmera em {% for w in white_warnings %}{{ w.nm }}nm ({{ w.level }}){% if not forloop.last %}, {% endif %}{% endfor %}. Com o PTFE no teto, a reflectância das amostras sai acima do real. Baixe a exposição dessas bandas (ou use "Ajustar exposição pelo PTFE") e refaça as calibrações. O ideal é o PTFE entre ~190 e 215.{% endif %}</div>
           {% if refl %}{{ refl.bbox_x|json_script:"refl-bbox-x" }}{{ refl.bbox_y|json_script:"refl-bbox-y" }}{{ refl.bbox_w|json_script:"refl-bbox-w" }}{{ refl.bbox_h|json_script:"refl-bbox-h" }}{{ refl.means|json_script:"refl-means-data" }}{% endif %}
           <div id="refl-tip" class="refl-tip"></div>
         </div>
@@ -716,6 +726,7 @@ const URLS = {
   routineSave: "{% url 'param_routine_save' %}",
   captureMode: "{% url 'param_capture_mode' %}",
   fluorScale: "{% url 'param_fluor_scale' %}",
+  ptfeExpose: "{% url 'param_band_ptfe_expose' %}",
   save:     "{% url 'param_save' %}",
   streamStop: "{% url 'video_feed_stop' %}",
   camSave:  "{% url 'param_camera_save' %}",
@@ -917,6 +928,77 @@ document.addEventListener('DOMContentLoaded', () => {
       document.querySelectorAll('#routine-body tr.routine-row').forEach(refreshRoutineRow);
     }));
 });
+
+const PTFE_STATUS = {
+  ok: '', approx: ' (aproximado)', max: ' — no máximo e ainda escuro: suba a intensidade do LED',
+  min: ' — estoura até na menor exposição: baixe a intensidade do LED', led_off: 'LED desligado (intensidade 0)',
+  camera: 'falha na câmera',
+};
+async function ptfeExpose(btn) {
+  if (!confirm('Coloque a placa PTFE na frente da câmera, ocupando boa parte da imagem (pelo menos uns 20%).\n\n'
+      + 'Cada banda vai acender e o sistema vai procurar a exposição em que a parte mais clara da placa fica em ~{{ ptfe_target_raw }}. '
+      + 'Os valores encontrados são preenchidos nos campos de cada banda — confira e clique em "Salvar todas". '
+      + 'A intensidade dos LEDs não muda. Leva de 1 a 2 minutos (cada LED fica no máximo ~4,5 s aceso por vez).')) return;
+  const orig = btn.textContent; btn.disabled = true; btn.textContent = 'Ajustando… (1–2 min)';
+  const wasStreaming = isStreaming();
+  if (wasStreaming && !(await streamOff())) { btn.disabled = false; btn.textContent = orig; return; }
+  try {
+    const d = await apiJSON(URLS.ptfeExpose, {});
+    if (!d.ok) { toast(d.error || 'Erro no ajuste'); return; }
+    const notes = [];
+    let filled = 0;
+    Object.entries(d.results).forEach(([nm, r]) => {
+      const row = bandRow(nm);
+      if (!row) return;
+      const input = row.querySelector('.band-exposure');
+      row.classList.remove('ptfe-filled', 'ptfe-warn');
+      if (r.exposure_ms) {
+        input.value = r.exposure_ms;
+        input.title = `Sugerido pelo PTFE: placa em ${r.level} (alvo ~${d.target})` + (PTFE_STATUS[r.status] || '');
+        row.classList.add(r.status === 'ok' || r.status === 'approx' ? 'ptfe-filled' : 'ptfe-warn');
+        filled++;
+      }
+      if (r.status !== 'ok') notes.push(`${nm} nm` + (PTFE_STATUS[r.status] || ''));
+    });
+    const sum = document.getElementById('ptfe-summary');
+    sum.innerHTML = '';
+    if (filled) {
+      const p = document.createElement('div');
+      p.textContent = `Exposições sugeridas preenchidas (alvo ~${d.target}, não salvas ainda)`
+        + (notes.length ? ' · ' + notes.join(' · ') : '') + '.';
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'btn btn-primary btn-sm'; b.textContent = 'Salvar todas';
+      b.onclick = () => saveAllBands(b);
+      sum.appendChild(p); sum.appendChild(b);
+    } else {
+      sum.textContent = 'Nenhuma exposição encontrada' + (notes.length ? ': ' + notes.join(' · ') : '.');
+    }
+    toast(filled ? 'Valores preenchidos — confira e clique em "Salvar todas"' : 'Ajuste sem resultado');
+  } catch (e) { toast('Erro no ajuste de exposição'); }
+  finally {
+    btn.disabled = false; btn.textContent = orig;
+    if (wasStreaming) streamOn();
+  }
+}
+
+async function saveAllBands(btn) {
+  const bands = [...document.querySelectorAll('.band-row')].map(row => {
+    const nm = row.dataset.nm;
+    const ms = Number(String(row.querySelector('.band-exposure').value).replace(',', '.')) || 15.7;
+    return { nm, intensity: bandIntensity(nm),
+             exposure_time_absolute: Math.max(1, Math.min({{ refl_max_exposure_units|stringformat:"d" }}, Math.round(ms * 10))) };
+  });
+  btn.disabled = true;
+  try {
+    await apiJSON(URLS.save, { bands });
+    const auto = document.getElementById('cam-auto_exposure');
+    if (auto && auto.checked) { auto.checked = false; onCamBool('auto_exposure', false); }
+    document.querySelectorAll('.band-row').forEach(r => r.classList.remove('ptfe-filled', 'ptfe-warn'));
+    document.getElementById('ptfe-summary').textContent =
+      'Exposições salvas ✓ — agora refaça as calibrações 100% e 0%.';
+    toast('Todas as bandas salvas ✓');
+  } catch (e) { toast('Erro ao salvar as bandas'); btn.disabled = false; }
+}
 
 async function setCaptureMode(mode) {
   const msg = (mode === 'yuyv'
@@ -1250,7 +1332,12 @@ function applyReflBox(box) {
       renderReflChart(d.means);
       document.getElementById('refl-result').textContent =
         Object.entries(d.means).map(([nm, v]) => `${nm}nm: ${v}`).join(' · ');
-      toast('Calibração de reflectância 100% salva ✓');
+      const ws = d.warnings || [];
+      document.getElementById('refl-warn').textContent = ws.length
+        ? '⚠ Branco estourado ou perto do teto da câmera em ' + ws.map(w => `${w.nm}nm (${w.level}${w.sat_pct ? ', ' + String(w.sat_pct).replace('.', ',') + '% saturado' : ''})`).join(', ')
+          + '. Com o PTFE no teto, a reflectância das amostras sai acima do real. Baixe a exposição dessas bandas (ou use "Ajustar exposição pelo PTFE") e refaça as calibrações. O ideal é o PTFE entre ~190 e 215.'
+        : '';
+      toast(ws.length ? 'Calibração salva, mas com branco estourado — veja o aviso' : 'Calibração de reflectância 100% salva ✓');
     })
     .catch(err => toast('Erro ao calcular: ' + err.message));
 }
